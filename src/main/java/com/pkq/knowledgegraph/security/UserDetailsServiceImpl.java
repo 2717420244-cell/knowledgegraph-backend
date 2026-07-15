@@ -27,11 +27,20 @@ public class UserDetailsServiceImpl implements UserDetailsService {
             throw new UsernameNotFoundException("用户不存在: " + username);
         }
 
-        // 包装成 Spring Security 认识的 UserDetails
-        return new org.springframework.security.core.userdetails.User(
+
+
+        // 返回自定义的 UserPrincipal，带 userId
+        return new UserPrincipal(
+                user.getId(),
                 user.getUsername(),
-                user.getPassword(),
-                Collections.emptyList()   // 空的权限列表，不做角色区分
-        );
+                user.getPassword());
+
+        //        添加userPrincipal之前
+//        // 包装成 Spring Security 认识的 UserDetails
+//        return new org.springframework.security.core.userdetails.User(
+//                user.getUsername(),
+//                user.getPassword(),
+//                Collections.emptyList()   // 空的权限列表，不做角色区分
+
     }
 }

@@ -26,23 +26,29 @@ public class JwtTokenProvider {
     /**
      * 生成 Token
      */
-    public String generateToken(String username) {
+    public String generateToken(Long userId,String username) {
         Date now = new Date();
         Date expiry = new Date(now.getTime() + expiration);
 
         return Jwts.builder()
-                .subject(username)       // "sub" 字段存用户名
+                .subject(String.valueOf(userId))   // sub = userId
+                .claim("username", username)        // 自定义字段存 username
                 .issuedAt(now)           // "iat" 签发时间
                 .expiration(expiry)      // "exp" 过期时间
                 .signWith(key)           // 用密钥签名
                 .compact();              // 拼成 header.payload.signature 格式
     }
 
+    /** 从 Token 中取出 userId */
+    public Long getUserId(String token) {
+        return Long.valueOf(parseClaims(token).getSubject());
+    }
     /**
      * 从 Token 中取出用户名
      */
     public String getUsername(String token) {
-        return parseClaims(token).getSubject();
+
+        return parseClaims(token).get("username",String.class);
     }
 
     /**

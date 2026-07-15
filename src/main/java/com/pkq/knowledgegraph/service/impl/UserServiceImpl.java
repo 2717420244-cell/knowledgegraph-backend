@@ -71,7 +71,8 @@ public class UserServiceImpl implements UserService {
         }
 
         // 4. 都正确，生成 JWT Token
-        String token = jwtTokenProvider.generateToken(user.getUsername());
+        String token = jwtTokenProvider.generateToken(user.getId(),
+                user.getUsername());
         log.info("用户登录成功: {}", user.getUsername());
 
         return LoginResponse.of(
