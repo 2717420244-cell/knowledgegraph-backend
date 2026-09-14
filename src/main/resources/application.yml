@@ -6,7 +6,9 @@ spring:
   threads:
     virtual:
       enabled: true  #java 21 ??????
-
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.neo4j.Neo4jAutoConfiguration
 
 server:
   port: 8080  #????
