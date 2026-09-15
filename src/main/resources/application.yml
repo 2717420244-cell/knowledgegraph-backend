@@ -5,10 +5,7 @@ spring:
     active: dev   #??application-dev.yml
   threads:
     virtual:
-      enabled: true  #java 21 ??????
-  autoconfigure:
-    exclude:
-      - org.springframework.boot.autoconfigure.neo4j.Neo4jAutoConfiguration
+      enabled: true  #java 21 虚拟线程
 
 server:
   port: 8080  #????
