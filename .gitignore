@@ -5,8 +5,9 @@ target/
 !**/src/test/**/target/
 
 # YAML
+# application-dev.yml 含数据库密码、JWT 密钥，不进版本库
+# 新环境请复制 application-dev.yml.example 改名后填写自己的密码
 application-dev.yml
-application.yml
 
 ### STS ###
 .apt_generated
