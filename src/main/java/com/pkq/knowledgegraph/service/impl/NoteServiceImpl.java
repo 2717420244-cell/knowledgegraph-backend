@@ -121,4 +121,15 @@ public class NoteServiceImpl implements NoteService {
         }
         return note;
     }
+
+    // ==================== 标记已解析 ====================
+
+    @Override
+    @Transactional
+    public void markParsed(Long noteId, Long userId) {
+        Note note = getOwnNote(noteId, userId);   // 复用权限校验
+        note.setStatus("parsed");
+        noteMapper.updateById(note);
+        log.info("笔记状态更新为已解析, id={}", noteId);
+    }
 }
