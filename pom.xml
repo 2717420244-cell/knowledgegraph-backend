@@ -9,9 +9,9 @@
         <relativePath/> <!-- lookup parent from repository -->
     </parent>
     <groupId>com.pkq</groupId>
-    <artifactId>demo</artifactId>
+    <artifactId>knowledge-graph-backend</artifactId>
     <version>0.0.1-SNAPSHOT</version>
-    <name>demo</name>
+    <name>knowledge-graph-backend</name>
     <description>demo</description>
     <url/>
     <licenses>

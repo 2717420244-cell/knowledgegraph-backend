@@ -1,5 +1,6 @@
 package com.pkq.knowledgegraph.service;
 
+import com.pkq.knowledgegraph.exception.BusinessException;
 import com.pkq.knowledgegraph.model.dto.ExtractionResult;
 import com.pkq.knowledgegraph.model.dto.GraphEdge;
 import com.pkq.knowledgegraph.model.dto.GraphNode;
@@ -13,6 +14,17 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.Iterator;
+
+import com.pkq.knowledgegraph.model.vo.GraphEdgeVO;
+import com.pkq.knowledgegraph.model.vo.GraphNodeDetailVO;
+import com.pkq.knowledgegraph.model.vo.GraphNodeVO;
+import com.pkq.knowledgegraph.model.vo.GraphStatsVO;
+import com.pkq.knowledgegraph.model.vo.GraphVO;
+import org.neo4j.driver.types.Node;
+import org.neo4j.driver.types.Relationship;
+
+import java.util.*;
 
 @Slf4j
 @Service
@@ -131,7 +143,6 @@ public class Neo4jGraphService {
 
     /**
      * 标签白名单校验。
-     *
      * 为什么必须这么做：Cypher 的标签（:Concept）和关系类型不能用参数绑定，
      * 只能字符串拼进语句里。如果直接把大模型的输出拼进去，
      * 一旦模型返回 "Concept) DELETE n //" 这种内容，就是一次 Cypher 注入。
@@ -151,17 +162,279 @@ public class Neo4jGraphService {
         return "RELATED_TO";
     }
 
-    /** 给前端可视化用：查全图（先简单实现，后面做子图时再优化） */
-    public List<Map<String, Object>> listAllNodes(int limit) {
-        Collection<Map<String, Object>> rows = neo4jClient.query("""
+//    /** 给前端可视化用：查全图（先简单实现，后面做子图时再优化） */
+//    public List<Map<String, Object>> listAllNodes(int limit) {
+//        Collection<Map<String, Object>> rows = neo4jClient.query("""
+//                        MATCH (n)
+//                        RETURN id(n) AS id, labels(n) AS labels, properties(n) AS props
+//                        LIMIT $limit
+//                        """)
+//                .bind(limit).to("limit")
+//                .fetch()
+//                .all();
+//
+//        return new ArrayList<>(rows);
+//    }
+//    已优化，在下面
+
+    // ==================== 查询：全图概览 ====================
+
+    /**
+     * 取全图快照。节点和边分开查，边只保留两端都在结果集里的。
+     */
+    public GraphVO getOverview(int limit) {
+        int size = Math.max(1, Math.min(limit, 500));   // 上限保护
+
+        List<Node> nodes = neo4jClient.query("MATCH (n) RETURN n AS n LIMIT $limit")
+                .bind(size).to("limit")
+                .fetch()
+                .all()
+                .stream()
+                .map(row -> (Node) row.get("n"))
+                .toList();
+
+        return buildGraph(nodes, fetchRelationshipsBetween(nodes));
+    }
+
+    // ==================== 查询：N 跳子图 ====================
+
+    /**
+     * 以某个实体为中心，向外扩展 depth 跳，取子图。
+     * 这是 D3 "双击节点展开" 功能的后端实现。
+     */
+    public GraphVO getSubgraph(String name, int depth) {
+        // 跳数必须限制：图遍历是组合爆炸，5 跳可能返回几十万节点
+        int d = Math.max(1, Math.min(depth, 3));
+
+        String cypher = String.format("""
+                MATCH path = (start {name: $name})-[*0..%d]-(other)
+                UNWIND nodes(path) AS n
+                RETURN collect(DISTINCT n) AS nodes
+                """, d);
+
+        Map<String, Object> row = neo4jClient.query(cypher)
+                .bind(name).to("name")
+                .fetch()
+                .one()
+                .orElse(null);
+
+        if (row == null || row.get("nodes") == null) {
+            return new GraphVO();
+        }
+
+        @SuppressWarnings("unchecked")
+        List<Node> nodes = (List<Node>) row.get("nodes");
+
+        return buildGraph(nodes, fetchRelationshipsBetween(nodes));
+    }
+
+    // ==================== 查询：节点详情 ====================
+
+    public GraphNodeDetailVO getNodeDetail(String name) {
+        Map<String, Object> nodeRow = neo4jClient
+                .query("MATCH (n {name: $name}) RETURN n AS node LIMIT 1")
+                .bind(name).to("name")
+                .fetch()
+                .one()
+                .orElse(null);
+
+        if (nodeRow == null || nodeRow.get("node") == null) {
+            throw new BusinessException(404, "节点不存在");
+        }
+
+        Node node = (Node) nodeRow.get("node");
+
+        GraphNodeDetailVO detail = new GraphNodeDetailVO();
+        detail.setId(node.elementId());
+        detail.setLabel(firstLabel(node));
+        detail.setName(textValue(node, "name"));
+        detail.setDescription(textValue(node, "description"));
+
+        // 出边和入边
+        neo4jClient.query("""
+                        MATCH (n {name: $name})-[r]-(m)
+                        RETURN type(r) AS relation,
+                               startNode(r) = n AS outgoing,
+                               m.name AS otherName,
+                               labels(m)[0] AS otherLabel
+                        """)
+                .bind(name).to("name")
+                .fetch()
+                .all()
+                .forEach(r -> {
+                    GraphNodeDetailVO.Neighbor nb = new GraphNodeDetailVO.Neighbor();
+                    nb.setRelation(String.valueOf(r.get("relation")));
+                    nb.setOutgoing(Boolean.TRUE.equals(r.get("outgoing")));
+                    nb.setOtherName(String.valueOf(r.get("otherName")));
+                    nb.setOtherLabel(String.valueOf(r.get("otherLabel")));
+                    detail.getNeighbors().add(nb);
+                });
+
+        // 出自哪篇笔记（Document -CONTAINS-> 本节点）
+        neo4jClient.query("""
+                        MATCH (d:Document)-[:CONTAINS]->(n {name: $name})
+                        RETURN d.id AS noteId, d.title AS title
+                        """)
+                .bind(name).to("name")
+                .fetch()
+                .all()
+                .forEach(r -> {
+                    GraphNodeDetailVO.SourceNote sn = new GraphNodeDetailVO.SourceNote();
+                    Object noteId = r.get("noteId");
+                    if (noteId != null) {
+                        sn.setNoteId(Long.valueOf(String.valueOf(noteId)));
+                    }
+                    sn.setTitle(String.valueOf(r.get("title")));
+                    detail.getSourceNotes().add(sn);
+                });
+
+        return detail;
+    }
+
+    // ==================== 查询：关键词搜索节点 ====================
+
+    public List<GraphNodeVO> searchNodes(String keyword, int limit) {
+        List<Node> nodes = neo4jClient.query("""
                         MATCH (n)
-                        RETURN id(n) AS id, labels(n) AS labels, properties(n) AS props
+                        WHERE toLower(coalesce(n.name, '')) CONTAINS toLower($keyword)
+                        RETURN n AS n
                         LIMIT $limit
                         """)
+                .bind(keyword).to("keyword")
                 .bind(limit).to("limit")
                 .fetch()
-                .all();
+                .all()
+                .stream()
+                .map(row -> (Node) row.get("n"))
+                .toList();
 
-        return new ArrayList<>(rows);
+        return nodes.stream().map(this::toNodeVO).toList();
+    }
+
+    // ==================== 查询：统计（仪表盘）====================
+
+    public GraphStatsVO getStats() {
+        GraphStatsVO stats = new GraphStatsVO();
+
+        stats.setNodeCount(countOne("MATCH (n) RETURN count(n) AS c"));
+        stats.setRelationCount(countOne("MATCH ()-[r]->() RETURN count(r) AS c"));
+
+        List<GraphStatsVO.LabelCount> labelStats = new ArrayList<>();
+        neo4jClient.query("""
+                        MATCH (n)
+                        RETURN labels(n)[0] AS label, count(*) AS cnt
+                        ORDER BY cnt DESC
+                        """)
+                .fetch()
+                .all()
+                .forEach(r -> {
+                    GraphStatsVO.LabelCount lc = new GraphStatsVO.LabelCount();
+                    lc.setLabel(String.valueOf(r.get("label")));
+                    lc.setCount(((Number) r.get("cnt")).longValue());
+                    labelStats.add(lc);
+                });
+        stats.setLabelStats(labelStats);
+
+        List<GraphStatsVO.RelationCount> relationStats = new ArrayList<>();
+        neo4jClient.query("""
+                        MATCH ()-[r]->()
+                        RETURN type(r) AS relation, count(*) AS cnt
+                        ORDER BY cnt DESC
+                        """)
+                .fetch()
+                .all()
+                .forEach(r -> {
+                    GraphStatsVO.RelationCount rc = new GraphStatsVO.RelationCount();
+                    rc.setRelation(String.valueOf(r.get("relation")));
+                    rc.setCount(((Number) r.get("cnt")).longValue());
+                    relationStats.add(rc);
+                });
+        stats.setRelationStats(relationStats);
+
+        return stats;
+    }
+
+    // ==================== 私有辅助方法 ====================
+
+    /**
+     * 查一组节点之间的所有关系。
+     * 只保留两端都在节点集合内的边，否则前端会画出指向"不存在节点"的悬空线。
+     */
+    private List<Relationship> fetchRelationshipsBetween(List<Node> nodes) {
+        if (nodes.isEmpty()) {
+            return List.of();
+        }
+
+        List<String> ids = nodes.stream().map(Node::elementId).toList();
+
+        return neo4jClient.query("""
+                        MATCH (n)-[r]->(m)
+                        WHERE elementId(n) IN $ids AND elementId(m) IN $ids
+                        RETURN r AS r
+                        """)
+                .bind(ids).to("ids")
+                .fetch()
+                .all()
+                .stream()
+                .map(row -> (Relationship) row.get("r"))
+                .toList();
+    }
+
+    /** 把节点和边组装成前端要的 GraphVO，顺带算度数 */
+    private GraphVO buildGraph(List<Node> nodes, List<Relationship> rels) {
+        GraphVO graph = new GraphVO();
+
+        Map<String, Integer> degreeMap = new HashMap<>();
+        for (Relationship r : rels) {
+            degreeMap.merge(r.startNodeElementId(), 1, Integer::sum);
+            degreeMap.merge(r.endNodeElementId(), 1, Integer::sum);
+        }
+
+        for (Node n : nodes) {
+            GraphNodeVO vo = toNodeVO(n);
+            vo.setDegree(degreeMap.getOrDefault(n.elementId(), 0));
+            graph.getNodes().add(vo);
+        }
+
+        for (Relationship r : rels) {
+            GraphEdgeVO e = new GraphEdgeVO();
+            e.setSource(r.startNodeElementId());
+            e.setTarget(r.endNodeElementId());
+            e.setRelation(r.type());
+            graph.getEdges().add(e);
+        }
+
+        return graph;
+    }
+
+    private GraphNodeVO toNodeVO(Node node) {
+        GraphNodeVO vo = new GraphNodeVO();
+        vo.setId(node.elementId());
+        vo.setLabel(firstLabel(node));
+        vo.setName(textValue(node, "name"));
+        vo.setDescription(textValue(node, "description"));
+        return vo;
+    }
+
+    private String firstLabel(Node node) {
+        Iterator<String> it = node.labels().iterator();
+        return it.hasNext() ? it.next() : "Unknown";
+    }
+
+    /** 安全取属性值，属性不存在时返回 null 而不是抛异常 */
+    private String textValue(Node node, String key) {
+        if (!node.containsKey(key)) {
+            return null;
+        }
+        org.neo4j.driver.Value v = node.get(key);
+        return v.isNull() ? null : v.asString();
+    }
+
+    private long countOne(String cypher) {
+        return neo4jClient.query(cypher)
+                .fetch()
+                .one()
+                .map(r -> ((Number) r.get("c")).longValue())
+                .orElse(0L);
     }
 }
