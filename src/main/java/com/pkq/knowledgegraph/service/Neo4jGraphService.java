@@ -318,6 +318,27 @@ public class Neo4jGraphService {
 
         stats.setNodeCount(countOne("MATCH (n) RETURN count(n) AS c"));
         stats.setRelationCount(countOne("MATCH ()-[r]->() RETURN count(r) AS c"));
+        stats.setIsolatedNodeCount(countOne("MATCH (n) WHERE NOT (n)--() RETURN count(n) AS c"));
+
+        List<GraphStatsVO.TopNode> topNodes = new ArrayList<>();
+        neo4jClient.query("""
+                        MATCH (n)
+                        WHERE EXISTS { MATCH (n)-[r]-() RETURN count(r) > 0 }
+                        RETURN n.name AS name, labels(n)[0] AS label,
+                               count { (n)--() } AS degree
+                        ORDER BY degree DESC, name ASC
+                        LIMIT 10
+                        """)
+                .fetch()
+                .all()
+                .forEach(r -> {
+                    GraphStatsVO.TopNode tn = new GraphStatsVO.TopNode();
+                    tn.setName(String.valueOf(r.get("name")));
+                    tn.setLabel(String.valueOf(r.get("label")));
+                    tn.setDegree(((Number) r.get("degree")).longValue());
+                    topNodes.add(tn);
+                });
+        stats.setTopNodes(topNodes);
 
         List<GraphStatsVO.LabelCount> labelStats = new ArrayList<>();
         neo4jClient.query("""
