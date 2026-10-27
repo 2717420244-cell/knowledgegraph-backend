@@ -22,6 +22,7 @@ public class LlmExtractionService {
 
     private final ChatLanguageModel chatLanguageModel;
     private final ObjectMapper objectMapper;
+    private final RuleBasedExtractionService ruleBasedExtractionService;
 
     /** 最大重试次数 */
     private static final int MAX_RETRY = 3;
@@ -58,7 +59,8 @@ public class LlmExtractionService {
 
     /**
      * 调用大模型抽取实体和关系。
-     * 失败会自动重试，最多 3 次。
+     * 失败会自动重试，最多 3 次；仍失败则降级到规则抽取（P0-2 兜底），
+     * 保证笔记不因大模型故障而解析失败。
      */
     public ExtractionResult extract(String noteContent) {
         String userMessage = SYSTEM_PROMPT + "\n\n以下是需要解析的笔记内容：\n" + noteContent;
@@ -82,7 +84,17 @@ public class LlmExtractionService {
             }
         }
 
-        throw new BusinessException(500, "AI 解析失败，已重试 3 次，请稍后再试");
+        // 3 次重试全部失败 → 降级到规则抽取，而不是直接抛 500
+        log.warn("LLM 抽取 {} 次重试全部失败，降级到规则抽取兜底", MAX_RETRY);
+        ExtractionResult fallback = ruleBasedExtractionService.extract(noteContent);
+        if (!fallback.getNodes().isEmpty()) {
+            log.info("规则抽取兜底成功: {} 个实体, {} 条关系",
+                    fallback.getNodes().size(), fallback.getEdges().size());
+            return fallback;
+        }
+
+        // 规则抽取也拿不到实体（比如笔记是空文本/纯代码），只能抛业务异常
+        throw new BusinessException(500, "AI 解析失败，已重试 3 次，且规则抽取未发现可用实体，请检查笔记内容");
     }
 
     /**
