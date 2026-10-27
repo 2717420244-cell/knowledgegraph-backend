@@ -127,6 +127,42 @@ public class Neo4jGraphService {
         return true;
     }
 
+    // ==================== 删除：笔记级联清理 ====================
+
+    /**
+     * 删除一篇笔记在图谱里的全部痕迹：
+     * 1. Document 节点 + 它的 CONTAINS 边（DETACH DELETE 一起带走）；
+     * 2. 因为这篇笔记被删而不再被任何笔记引用的孤儿实体（连同它们的关系）。
+     *
+     * 实体节点是按 name 全局 MERGE 去重、跨笔记共享的：
+     * 比如「RAG」同时出现在两篇笔记里，删掉其中一篇，
+     * RAG 节点仍被另一篇 CONTAINS，必须保留，只删真正无人引用的孤儿。
+     *
+     * 注意调用顺序：必须先删 Document 再清孤儿——
+     * 孤儿判定依赖「没有 CONTAINS 指向它」，Document 还在时判定结果不对。
+     */
+    public void deleteNoteGraph(Long noteId) {
+        // 1. 删 Document 节点及其 CONTAINS 出边
+        neo4jClient.query("""
+                        MATCH (d:Document {id: $noteId})
+                        DETACH DELETE d
+                        """)
+                .bind(noteId).to("noteId")
+                .run();
+
+        // 2. 清孤儿实体：只清理实体标签（不含 Document），且已无任何笔记 CONTAINS 它
+        //    DETACH DELETE 会连带删掉孤儿实体与其他实体之间的关系
+        neo4jClient.query("""
+                        MATCH (n)
+                        WHERE any(l IN labels(n) WHERE l IN ['Concept', 'Person', 'Event'])
+                          AND NOT ()-[:CONTAINS]->(n)
+                        DETACH DELETE n
+                        """)
+                .run();
+
+        log.info("笔记图谱已级联删除: noteId={}", noteId);
+    }
+
     /** 笔记 CONTAINS 实体 */
     private void linkNoteToEntity(Long noteId, GraphNode node) {
         String label = safeLabel(node.getType());

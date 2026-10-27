@@ -10,6 +10,7 @@ import com.pkq.knowledgegraph.model.dto.UpdateNoteRequest;
 import com.pkq.knowledgegraph.model.entity.Note;
 import com.pkq.knowledgegraph.model.vo.NoteVO;
 import com.pkq.knowledgegraph.service.NoteService;
+import com.pkq.knowledgegraph.service.Neo4jGraphService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -23,6 +24,7 @@ import java.util.List;
 public class NoteServiceImpl implements NoteService {
 
     private final NoteMapper noteMapper;
+    private final Neo4jGraphService neo4jGraphService;
 
     // ==================== 创建 ====================
 
@@ -63,12 +65,23 @@ public class NoteServiceImpl implements NoteService {
 
     // ==================== 删除 ====================
 
+    /**
+     * 删除笔记 = MySQL 行删除 + Neo4j 图谱级联清理。
+     *
+     * 顺序：先清 Neo4j，再删 MySQL。
+     * 两个库之间没有跨库事务，失败场景分析：
+     * - Neo4j 清理失败 → 抛异常，MySQL 未动，用户可重试（安全）；
+     * - Neo4j 已清、MySQL 删除失败 → 事务回滚，笔记还在，
+     *   图谱数据丢了但可以重新解析恢复（无不可逆损失）。
+     * 反过来先删 MySQL 的话，一旦清理失败就退回「图谱残留删不掉」的老 bug。
+     */
     @Override
     @Transactional
     public void delete(Long noteId, Long userId) {
         getOwnNote(noteId, userId);   // 确认是自己的，才能删
+        neo4jGraphService.deleteNoteGraph(noteId);   // 先清图谱（Document+CONTAINS+孤儿实体）
         noteMapper.deleteById(noteId);
-        log.info("笔记删除成功, id={}", noteId);
+        log.info("笔记删除成功（含图谱级联清理）, id={}", noteId);
     }
 
     // ==================== 列表（分页） ====================
