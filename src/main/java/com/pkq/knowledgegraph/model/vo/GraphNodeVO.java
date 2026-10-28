@@ -11,7 +11,7 @@ public class GraphNodeVO {
     /** Neo4j 的 elementId，全局唯一，前端用它做节点标识 */
     private String id;
 
-    /** 节点标签：Concept / Person / Event / Document */
+    /** 节点标签：Concept / Person / Event（Document 不进入图谱视图） */
     private String label;
 
     /** 显示名称 */

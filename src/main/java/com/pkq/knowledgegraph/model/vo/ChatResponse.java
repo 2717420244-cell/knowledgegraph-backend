@@ -1,5 +1,6 @@
 package com.pkq.knowledgegraph.model.vo;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
 import lombok.Data;
 
 import java.util.ArrayList;
@@ -19,4 +20,12 @@ public class ChatResponse {
 
     /** 从问题里识别出的入口实体 */
     private List<String> hitEntities = new ArrayList<>();
+
+    /**
+     * 本次回答是否有图谱依据。
+     * false = 图谱里一条相关关系/笔记都没检索到，答案是不经 LLM 的固定话术，
+     * 前端据此隐藏「命中实体 / 引用来源」区，避免"看起来有溯源、其实是模型自由发挥"。
+     */
+    @JsonProperty("hasEvidence")
+    private boolean hasEvidence = true;
 }

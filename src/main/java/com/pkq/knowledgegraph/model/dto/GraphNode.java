@@ -11,7 +11,7 @@ public class GraphNode {
     /** 实体名称，例如 "RAG"、"向量数据库" */
     private String name;
 
-    /** 实体类型：Concept / Person / Event / Document */
+    /** 实体类型：Concept / Person / Event（Document 是笔记锚点，不作为实体类型） */
     private String type;
 
     /** 一句话描述 */

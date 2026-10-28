@@ -67,7 +67,18 @@ public class GraphRagService {
         // 4. 查来源笔记
         response.setSources(findSources(nodeNames));
 
-        // 5. 组装上下文并生成答案
+        // 5. 图谱里什么都没有：直接明说，不调 LLM
+        //    图谱查不到还让模型答，答案全靠通用知识，却仍然带"引用来源"框，
+        //    观感上像是有溯源的 —— 这是最危险的一种幻觉。
+        if (paths.isEmpty() && response.getSources().isEmpty()) {
+            response.setHasEvidence(false);
+            response.setAnswer("未在知识图谱中找到与问题相关的信息。"
+                    + "请先解析相关笔记，或换个与已有关联概念相关的问题。");
+            log.info("图谱无命中，直接拒答: question={}", question);
+            return response;
+        }
+
+        // 6. 组装上下文并生成答案
         String prompt = buildPrompt(question, paths, response.getSources());
         String answer = chatLanguageModel.generate(prompt);
         response.setAnswer(answer);

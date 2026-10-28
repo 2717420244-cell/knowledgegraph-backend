@@ -43,7 +43,8 @@ public class LlmExtractionService {
             }
 
             约束条件：
-            1. type 只能是 Concept、Person、Event、Document 之一，绝大多数情况用 Concept。
+            1. type 只能是 Concept、Person、Event 之一，绝大多数情况用 Concept。
+               （不要输出 Document —— 笔记本身由系统维护，不是知识点。）
             2. relation 只能是 DEPENDS_ON、RELATED_TO、IS_A、USED_IN、CREATED_BY 之一。
                - DEPENDS_ON：依赖关系，A 依赖 B
                - RELATED_TO：相关关系，A 与 B 有关联

@@ -34,12 +34,18 @@ public class ParseController {
         NoteVO note = noteService.getById(id, userId);
 
         // 2. 调大模型抽取
+        //    顺序很关键：先抽取成功，再动旧图。
+        //    如果先清图再抽取，LLM 超时/失败会把已有图谱清空却写不回新数据。
         ExtractionResult extraction = llmExtractionService.extract(note.getContent());
 
-        // 3. 写入 Neo4j
+        // 3. 清掉上一次解析留下的痕迹（Document 的 CONTAINS 边 + 无人引用的孤儿实体）
+        //    否则编辑过的笔记重解析后，旧实体会一直连着这篇笔记
+        neo4jGraphService.clearNoteGraph(id);
+
+        // 4. 写入 Neo4j
         int edgeCount = neo4jGraphService.saveGraph(id, note.getTitle(), extraction);
 
-        // 4. 更新笔记状态
+        // 5. 更新笔记状态
         noteService.markParsed(id, userId);
 
         return Result.ok(ParseResultVO.of(id, extraction.getNodes().size(), edgeCount));
