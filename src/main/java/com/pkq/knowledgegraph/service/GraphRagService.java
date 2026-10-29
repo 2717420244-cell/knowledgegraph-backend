@@ -7,6 +7,8 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.neo4j.core.Neo4jClient;
 import org.springframework.stereotype.Service;
+import com.pkq.knowledgegraph.mapper.NoteMapper;
+import com.pkq.knowledgegraph.model.entity.Note;
 import com.pkq.knowledgegraph.model.vo.RelationPath;
 import com.pkq.knowledgegraph.model.vo.SourceRef;
 import com.pkq.knowledgegraph.model.vo.ChatResponse;
@@ -21,11 +23,16 @@ public class GraphRagService {
     private final ChatLanguageModel chatLanguageModel;
     private final Neo4jClient neo4jClient;
     private final ObjectMapper objectMapper;
+    private final NoteMapper noteMapper;
 
     /** 最多取多少条关系路径进 Prompt */
     private static final int MAX_PATHS = 30;
     /** 每个实体最多收集多少条路径 */
     private static final int PATHS_PER_ENTITY = 20;
+    /** 每篇笔记最多取几段原文进 Prompt */
+    private static final int MAX_SNIPPETS_PER_NOTE = 2;
+    /** Prompt 里原文片段的总字数上限，防止撑爆上下文 */
+    private static final int MAX_SNIPPET_CHARS_IN_PROMPT = 1200;
 
     private static final String ENTITY_PROMPT = """
             你是知识图谱问答系统的实体识别模块。
@@ -64,8 +71,9 @@ public class GraphRagService {
             nodeNames.add(p.getTarget());
         }
 
-        // 4. 查来源笔记
+        // 4. 查来源笔记，并把命中实体在正文里定位成原文片段（轻量句级溯源）
         response.setSources(findSources(nodeNames));
+        fillSnippets(response.getSources());
 
         // 5. 图谱里什么都没有：直接明说，不调 LLM
         //    图谱查不到还让模型答，答案全靠通用知识，却仍然带"引用来源"框，
@@ -135,6 +143,52 @@ public class GraphRagService {
         return paths;
     }
 
+    /**
+     * 给每条来源补上「命中的原文片段」。
+     *
+     * <p>图谱只记了实体与关系，答案要能落到具体句子才算溯源；
+     * 这里用实体名在正文里做字符串定位，不需要分块表与向量库。
+     */
+    private void fillSnippets(List<SourceRef> sources) {
+        for (SourceRef ref : sources) {
+            if (ref.getNoteId() == null) {
+                continue;
+            }
+            try {
+                Note note = noteMapper.selectById(ref.getNoteId());
+                if (note == null || note.getContent() == null || note.getContent().isBlank()) {
+                    continue;
+                }
+                List<SnippetLocator.Snippet> hits =
+                        SnippetLocator.locate(note.getContent(), ref.getRelatedEntities(), MAX_SNIPPETS_PER_NOTE);
+                if (hits.isEmpty()) {
+                    continue;
+                }
+
+                // 最多两段，按命中实体数排序后的顺序拼接（前端用 blockquote 换行显示）
+                List<String> texts = new ArrayList<>();
+                List<String> matched = new ArrayList<>();
+                for (SnippetLocator.Snippet hit : hits) {
+                    texts.add(hit.text());
+                    for (String entity : hit.matchedEntities()) {
+                        if (!matched.contains(entity)) {
+                            matched.add(entity);
+                        }
+                    }
+                }
+                ref.setSnippet(String.join("\n", texts));
+                ref.setSnippetStart(hits.get(0).start());
+                ref.setMatchedEntities(matched);
+
+                int related = ref.getRelatedEntities() == null ? 0 : ref.getRelatedEntities().size();
+                ref.setScore(related == 0 ? 0d
+                        : Math.round(matched.size() * 100.0 / related) / 100.0);
+            } catch (Exception e) {
+                log.warn("笔记 [{}] 片段定位失败: {}", ref.getNoteId(), e.getMessage());
+            }
+        }
+    }
+
     private List<SourceRef> findSources(Set<String> nodeNames) {
         if (nodeNames.isEmpty()) {
             return List.of();
@@ -176,12 +230,24 @@ public class GraphRagService {
             paths.stream().limit(MAX_PATHS).forEach(p -> sb.append(p.toText()).append('\n'));
         }
 
-        sb.append("\n【相关笔记】\n");
+        sb.append("\n【相关笔记原文】\n");
         if (sources.isEmpty()) {
             sb.append("（未找到相关笔记）\n");
         } else {
-            sources.forEach(s -> sb.append("- 《").append(s.getNoteTitle()).append("》")
-                    .append("（涉及：").append(String.join("、", s.getRelatedEntities())).append("）\n"));
+            int budget = MAX_SNIPPET_CHARS_IN_PROMPT;
+            for (SourceRef s : sources) {
+                sb.append("- 《").append(s.getNoteTitle()).append("》（涉及：")
+                        .append(String.join("、", s.getRelatedEntities())).append("）\n");
+                String snippet = s.getSnippet();
+                if (snippet == null || snippet.isBlank() || budget <= 0) {
+                    continue;
+                }
+                if (snippet.length() > budget) {
+                    snippet = snippet.substring(0, budget) + "…";
+                }
+                sb.append("  原文：").append(snippet).append('\n');
+                budget -= snippet.length();
+            }
         }
 
         sb.append("\n【用户问题】\n").append(question).append('\n');
