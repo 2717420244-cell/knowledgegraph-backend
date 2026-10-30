@@ -23,48 +23,22 @@ public class LlmExtractionService {
     private final ChatLanguageModel chatLanguageModel;
     private final ObjectMapper objectMapper;
     private final RuleBasedExtractionService ruleBasedExtractionService;
+    private final ExtractionPromptService extractionPromptService;
 
     /** 最大重试次数 */
     private static final int MAX_RETRY = 3;
-
-    private static final String SYSTEM_PROMPT = """
-            你是一个知识图谱抽取专家，专注于人工智能、大语言模型、RAG、向量检索、Embedding 等技术领域。
-
-            请从用户给出的笔记文本中抽取知识实体和实体间的关系，只输出 JSON，不要输出任何解释性文字。
-
-            输出格式必须严格如下：
-            {
-              "nodes": [
-                {"name": "RAG", "type": "Concept", "description": "检索增强生成，结合检索与生成的技术范式"}
-              ],
-              "edges": [
-                {"source": "RAG", "target": "向量检索", "relation": "DEPENDS_ON"}
-              ]
-            }
-
-            约束条件：
-            1. type 只能是 Concept、Person、Event 之一，绝大多数情况用 Concept。
-               （不要输出 Document —— 笔记本身由系统维护，不是知识点。）
-            2. relation 只能是 DEPENDS_ON、RELATED_TO、IS_A、USED_IN、CREATED_BY 之一。
-               - DEPENDS_ON：依赖关系，A 依赖 B
-               - RELATED_TO：相关关系，A 与 B 有关联
-               - IS_A：上下位关系，A 是 B 的一种
-               - USED_IN：A 被应用在 B 中
-               - CREATED_BY：A 由 B 提出/创建
-            3. 实体名要简洁规范，2 到 10 个字，不要带解释性后缀。
-            4. 只抽取文本中明确提到的内容，严禁脑补文本中不存在的知识。
-            5. 抽取 5 到 15 个实体、5 到 20 条关系。
-            6. edges 中的 source 和 target 必须出现在 nodes 的 name 中，不能凭空出现。
-            7. 如果文本与 AI、大模型、RAG、向量检索等技术无关，仍然按上述规则抽取，不要拒绝回答。
-            """;
 
     /**
      * 调用大模型抽取实体和关系。
      * 失败会自动重试，最多 3 次；仍失败则降级到规则抽取（P0-2 兜底），
      * 保证笔记不因大模型故障而解析失败。
+     *
+     * 需要 userId 是因为 Prompt 可以按用户自定义：同一篇笔记，
+     * 不同用户配置的抽取规则不同，结果也应该不同。
      */
-    public ExtractionResult extract(String noteContent) {
-        String userMessage = SYSTEM_PROMPT + "\n\n以下是需要解析的笔记内容：\n" + noteContent;
+    public ExtractionResult extract(Long userId, String noteContent) {
+        String systemPrompt = extractionPromptService.currentPrompt(userId);
+        String userMessage = systemPrompt + "\n\n以下是需要解析的笔记内容：\n" + noteContent;
 
         for (int attempt = 1; attempt <= MAX_RETRY; attempt++) {
             try {

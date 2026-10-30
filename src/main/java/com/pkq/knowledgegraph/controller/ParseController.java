@@ -57,10 +57,10 @@ public class ParseController {
         }
 
         try {
-            // 4. 调大模型抽取
+            // 4. 调大模型抽取（带上 userId：抽取 Prompt 可以按用户自定义）
             //    顺序很关键：先抽取成功，再动旧图。
             //    如果先清图再抽取，LLM 超时/失败会把已有图谱清空却写不回新数据。
-            ExtractionResult extraction = llmExtractionService.extract(note.getContent());
+            ExtractionResult extraction = llmExtractionService.extract(userId, note.getContent());
 
             // 4.5 实体归一化：「RAG / RAG 技术 / 检索增强生成」写库前合并成一个节点，
             //     否则图谱里同一个概念会裂成好几个，边也连不上

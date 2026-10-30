@@ -57,3 +57,13 @@ CREATE TABLE IF NOT EXISTS message (
     INDEX idx_conversation_id (conversation_id),
     INDEX idx_user_id (user_id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+-- 抽取 Prompt 自定义表：一个用户最多一行，没有行=用内置默认 Prompt
+-- 存库而不是放配置文件，是为了改完立即生效、不用重启服务
+CREATE TABLE IF NOT EXISTS extraction_prompt (
+    id          BIGINT PRIMARY KEY AUTO_INCREMENT,
+    user_id     BIGINT   NOT NULL COMMENT '属于哪个用户',
+    content     TEXT     NOT NULL COMMENT '完整的 system prompt 文本',
+    created_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at  DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE KEY uk_user_id (user_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
