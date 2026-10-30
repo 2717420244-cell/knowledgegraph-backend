@@ -34,7 +34,8 @@ public class SecurityConfig {
 
                 // 3. 配置接口权限
                 .authorizeHttpRequests(auth -> auth
-                        .requestMatchers("/api/auth/**").permitAll()   // 白名单
+                        .requestMatchers("/api/auth/**").permitAll()   // 白名单：登录注册
+                        .requestMatchers("/api/docs", "/api/docs/**").permitAll() // 接口文档不需要登录才能看
                         .anyRequest().authenticated())                  // 其他都要登录
 
                 // 4. 插入 JWT 过滤器
