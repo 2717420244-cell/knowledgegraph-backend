@@ -30,3 +30,30 @@ CREATE TABLE IF NOT EXISTS note (
     updated_at  DATETIME     DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     INDEX idx_user_id (user_id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 问答会话表：一次「进入问答页」的问答都归在最新那个会话下
+-- 现在就建表而不是把消息平铺一张表，是为了以后做多轮对话、多会话切换时不用改表结构
+CREATE TABLE IF NOT EXISTS conversation (
+                                            id          BIGINT PRIMARY KEY AUTO_INCREMENT,
+                                            user_id     BIGINT       NOT NULL COMMENT '属于哪个用户',
+    title       VARCHAR(128) DEFAULT '我的问答' COMMENT '会话标题',
+    created_at  DATETIME     DEFAULT CURRENT_TIMESTAMP,
+    updated_at  DATETIME     DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '最近活跃时间，用于取最新会话',
+    INDEX idx_user_id (user_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 消息表：一问一答两行。AI 那行存答案 + 依据快照 + 耗时，同时充当查询日志
+-- 列名用 msg_role 而不是 role：ROLE 是 MySQL 8 的保留字
+CREATE TABLE IF NOT EXISTS message (
+                                       id              BIGINT PRIMARY KEY AUTO_INCREMENT,
+                                       conversation_id BIGINT      NOT NULL COMMENT '所属会话',
+                                       user_id         BIGINT      NOT NULL COMMENT '冗余一份，方便按用户取历史和清空',
+    msg_role        VARCHAR(16) NOT NULL COMMENT 'user-提问 / ai-回答',
+    content         LONGTEXT              COMMENT '问题原文或答案原文',
+    sources_json    LONGTEXT              COMMENT 'AI 消息的依据快照 JSON: {paths, sources, hitEntities, hasEvidence}',
+    has_evidence    TINYINT     DEFAULT 1 COMMENT '本次回答是否有图谱依据，0 表示走了拒答分支',
+    latency_ms      INT                   COMMENT '本次问答耗时（毫秒），即查询日志',
+    created_at      DATETIME    DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_conversation_id (conversation_id),
+    INDEX idx_user_id (user_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
