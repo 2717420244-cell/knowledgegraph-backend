@@ -17,8 +17,7 @@ import java.util.Set;
 public final class ApiCatalog {
 
     public static final String TITLE = "KnowledgeGraph GraphRAG API";
-    public static final String VERSION = "1.0.0";
-    public static final String DESCRIPTION = """
+    public static final String VERSION = "1.0.0";    public static final String DESCRIPTION = """
             个人知识库的「笔记 → 图谱 → 问答」应用接口。
             除 /api/auth/** 与 /api/docs/** 外，均需在请求头携带 Authorization: Bearer <token>。
             业务错误统一放在响应体 code 字段里（HTTP 状态码通常仍为 200），
@@ -79,6 +78,16 @@ public final class ApiCatalog {
             new Endpoint("PUT", "/api/prompt/extraction", "设置", "保存自定义抽取 Prompt（20—4000 字符）", true,
                     List.of(), "content"),
             new Endpoint("DELETE", "/api/prompt/extraction", "设置", "恢复内置默认抽取 Prompt", true,
+                    List.of(), null),
+
+            // 个人中心
+            new Endpoint("GET", "/api/user/me", "个人中心", "当前登录用户的资料（不含密码）", true,
+                    List.of(), null),
+            new Endpoint("PUT", "/api/user/profile", "个人中心", "修改邮箱与头像地址", true,
+                    List.of(), "email?, avatarUrl?"),
+            new Endpoint("PUT", "/api/user/password", "个人中心", "修改密码（需验原密码）", true,
+                    List.of(), "oldPassword, newPassword"),
+            new Endpoint("DELETE", "/api/user/me", "个人中心", "注销账号（逻辑删除，Token 下一请求失效）", true,
                     List.of(), null),
 
             // 文档自身

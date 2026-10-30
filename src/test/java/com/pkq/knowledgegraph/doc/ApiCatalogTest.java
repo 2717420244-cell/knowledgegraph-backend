@@ -38,6 +38,7 @@ class ApiCatalogTest {
             GraphController.class,
             ChatController.class,
             PromptController.class,
+            UserController.class,
             ApiDocController.class
     );
 

@@ -3,10 +3,13 @@ package com.pkq.knowledgegraph.service.impl;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.pkq.knowledgegraph.exception.BusinessException;
 import com.pkq.knowledgegraph.mapper.UserMapper;
+import com.pkq.knowledgegraph.model.dto.ChangePasswordRequest;
 import com.pkq.knowledgegraph.model.dto.LoginRequest;
 import com.pkq.knowledgegraph.model.dto.LoginResponse;
 import com.pkq.knowledgegraph.model.dto.RegisterRequest;
+import com.pkq.knowledgegraph.model.dto.UpdateProfileRequest;
 import com.pkq.knowledgegraph.model.entity.User;
+import com.pkq.knowledgegraph.model.vo.UserVO;
 import com.pkq.knowledgegraph.security.JwtTokenProvider;
 import com.pkq.knowledgegraph.service.UserService;
 import lombok.RequiredArgsConstructor;
@@ -79,5 +82,70 @@ public class UserServiceImpl implements UserService {
                 token,
                 jwtTokenProvider.getExpiration(),
                 user.getUsername());
+    }
+
+    // ==================== 个人资料 ====================
+
+    @Override
+    public UserVO me(Long userId) {
+        return UserVO.of(requireUser(userId));
+    }
+
+    @Override
+    @Transactional
+    public UserVO updateProfile(Long userId, UpdateProfileRequest request) {
+        User user = requireUser(userId);
+
+        // 邮箱允许清空（传空串等价于不填），但填了就必须是合法地址
+        String email = request.getEmail() == null ? null : request.getEmail().trim();
+        user.setEmail(email == null || email.isEmpty() ? null : email);
+        user.setAvatarUrl(request.getAvatarUrl());
+
+        userMapper.updateById(user);
+        log.info("用户 {} 更新了个人资料", user.getUsername());
+        return UserVO.of(user);
+    }
+
+    @Override
+    @Transactional
+    public void changePassword(Long userId, ChangePasswordRequest request) {
+        User user = requireUser(userId);
+
+        // 必须验旧密码：否则 Token 一旦泄漏，攻击者可直接改密码锁死账号
+        if (!passwordEncoder.matches(request.getOldPassword(), user.getPassword())) {
+            throw new BusinessException(400, "原密码不正确");
+        }
+        if (passwordEncoder.matches(request.getNewPassword(), user.getPassword())) {
+            throw new BusinessException(400, "新密码不能与原密码相同");
+        }
+
+        user.setPassword(passwordEncoder.encode(request.getNewPassword()));
+        userMapper.updateById(user);
+        log.info("用户 {} 修改了密码", user.getUsername());
+    }
+
+    /**
+     * 注销账号：逻辑删除（MyBatis-Plus @TableLogic 会把 deleted 置 1）。
+     *
+     * 为什么不物理删除：笔记、图谱、问答历史都带 user_id，物理删用户会留下无主数据；
+     * 保留数据也方便误点后人工恢复。
+     * Token 不需要手动吊销 —— JwtAuthenticationFilter 每次请求都会按用户名查库，
+     * 用户查不到就按未认证处理，下一请求即失效。
+     */
+    @Override
+    @Transactional
+    public void deactivate(Long userId) {
+        User user = requireUser(userId);
+        userMapper.deleteById(user.getId());
+        log.info("用户 {} 注销账号", user.getUsername());
+    }
+
+    /** 取当前用户；查不到说明账号已被注销 */
+    private User requireUser(Long userId) {
+        User user = userMapper.selectById(userId);
+        if (user == null) {
+            throw new BusinessException(401, "账号不存在或已注销，请重新登录");
+        }
+        return user;
     }
 }

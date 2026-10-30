@@ -38,7 +38,16 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
             String username = jwtTokenProvider.getUsername(token);
 
             // 查数据库确认用户还存在（防止用户已被删除但 Token 未过期）
-            UserDetails userDetails = userDetailsService.loadUserByUsername(username);
+            // 用户注销后这里会抛 UsernameNotFoundException：不能让它冒到容器层变成 500，
+            // 直接当作「未认证」继续放行，由 SecurityConfig 给出 401/403
+            UserDetails userDetails;
+            try {
+                userDetails = userDetailsService.loadUserByUsername(username);
+            } catch (org.springframework.security.core.userdetails.UsernameNotFoundException e) {
+                logger.warn("Token 有效但用户已不存在（可能已注销），按未认证处理: " + username);
+                filterChain.doFilter(request, response);
+                return;
+            }
 
             // 把用户信息放入安全上下文
             UsernamePasswordAuthenticationToken authentication =
