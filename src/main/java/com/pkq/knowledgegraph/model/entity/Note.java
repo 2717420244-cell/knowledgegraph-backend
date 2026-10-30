@@ -20,7 +20,7 @@ public class Note {
 
     private String fileType;       // markdown / pdf
 
-    private String status;         // draft / parsed / archived
+    private String status;         // draft / parsing / parsed / archived
 
     private String sourceUrl;      // 原文链接
 

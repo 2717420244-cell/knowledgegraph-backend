@@ -16,6 +16,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.LocalDateTime;
 import java.util.List;
 
 @Slf4j
@@ -78,7 +79,15 @@ public class NoteServiceImpl implements NoteService {
     @Override
     @Transactional
     public void delete(Long noteId, Long userId) {
-        getOwnNote(noteId, userId);   // 确认是自己的，才能删
+        Note note = getOwnNote(noteId, userId);   // 确认是自己的，才能删
+
+        // 解析中删除会留下「抽取完成后写回一个已删除笔记的 Document」的脏数据，先挡住。
+        // 仍带 5 分钟新鲜度判断：卡死的 parsing 不能永久阻止删除。
+        if ("parsing".equals(note.getStatus()) && note.getUpdatedAt() != null
+                && note.getUpdatedAt().isAfter(LocalDateTime.now().minusMinutes(5))) {
+            throw new BusinessException(409, "笔记正在解析中，等解析结束后再删除");
+        }
+
         neo4jGraphService.deleteNoteGraph(noteId);   // 先清图谱（Document+CONTAINS+孤儿实体）
         noteMapper.deleteById(noteId);
         log.info("笔记删除成功（含图谱级联清理）, id={}", noteId);
@@ -144,5 +153,26 @@ public class NoteServiceImpl implements NoteService {
         note.setStatus("parsed");
         noteMapper.updateById(note);
         log.info("笔记状态更新为已解析, id={}", noteId);
+    }
+
+    // ==================== 解析中状态 ====================
+
+    @Override
+    public boolean tryMarkParsing(Long noteId, Long userId) {
+        getOwnNote(noteId, userId);   // 不存在 404 / 不是自己的 403
+        boolean claimed = noteMapper.claimParsing(noteId, userId) > 0;
+        if (claimed) {
+            log.info("笔记开始解析, id={}", noteId);
+        } else {
+            log.warn("笔记正在解析中，拒绝重复触发, id={}", noteId);
+        }
+        return claimed;
+    }
+
+    @Override
+    public void markParseFailed(Long noteId, Long userId) {
+        if (noteMapper.releaseParsing(noteId) > 0) {
+            log.warn("解析失败，笔记状态回退为未解析, id={}", noteId);
+        }
     }
 }

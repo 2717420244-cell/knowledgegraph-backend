@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS note (
     title       VARCHAR(256) NOT NULL COMMENT '标题',
     content     LONGTEXT              COMMENT 'Markdown 原文',
     file_type   VARCHAR(16)  DEFAULT 'markdown' COMMENT 'markdown / pdf',
-    status      VARCHAR(16)  DEFAULT 'draft' COMMENT 'draft-未解析 / parsed-已解析 / archived-归档',
+    status      VARCHAR(16)  DEFAULT 'draft' COMMENT 'draft-未解析 / parsing-解析中 / parsed-已解析 / archived-归档',
     source_url  VARCHAR(1024)         COMMENT '原文链接',
     deleted     TINYINT      DEFAULT 0 COMMENT '逻辑删除: 0-未删除, 1-已删除',
     created_at  DATETIME     DEFAULT CURRENT_TIMESTAMP,
