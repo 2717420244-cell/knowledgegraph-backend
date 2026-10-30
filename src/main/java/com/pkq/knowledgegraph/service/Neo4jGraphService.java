@@ -58,6 +58,14 @@ public class Neo4jGraphService {
     }
 
     /**
+     * 单张图最多返回多少个节点。
+     *
+     * <p>力导向布局每帧要算所有节点两两之间的斥力，节点数翻倍、计算量翻四倍；
+     * 300 是浏览器里仍能拖动、缩放流畅的量级，再多就该靠下钻与筛选去看。
+     */
+    private static final int MAX_GRAPH_NODES = 300;
+
+    /**
      * 把一次抽取的结果写进 Neo4j。
      * 用 MERGE 语义：已存在的节点更新属性，不存在则创建，自动去重。
      *
@@ -250,13 +258,19 @@ public class Neo4jGraphService {
 
     /**
      * 取全图快照。节点和边分开查，边只保留两端都在结果集里的。
+     *
+     * <p>节点按关联度倒序取，超出上限时截断并打 {@code truncated} 标记 ——
+     * 力导向图在几百个节点以上就开始卡（每帧要算 O(n²) 的斥力），
+     * 与其等浏览器假死，不如少画一些、告诉用户可以双击下钻。
      */
     public GraphVO getOverview(int limit) {
-        int size = Math.max(1, Math.min(limit, 500));   // 上限保护
+        int size = Math.max(1, Math.min(limit, MAX_GRAPH_NODES));
 
         List<Node> nodes = neo4jClient.query("""
                         MATCH (n)
                         WHERE %s
+                        WITH n, size([(n)--() | 1]) AS deg
+                        ORDER BY deg DESC
                         RETURN n AS n
                         LIMIT $limit
                         """.formatted(visibleEntity("n")))
@@ -267,7 +281,10 @@ public class Neo4jGraphService {
                 .map(row -> (Node) row.get("n"))
                 .toList();
 
-        return buildGraph(nodes, fetchRelationshipsBetween(nodes));
+        GraphVO graph = buildGraph(nodes, fetchRelationshipsBetween(nodes));
+        graph.setTotalNodes((int) countEntities());
+        graph.setTruncated(graph.getTotalNodes() > graph.getNodes().size());
+        return graph;
     }
 
     // ==================== 查询：N 跳子图 ====================
@@ -280,16 +297,19 @@ public class Neo4jGraphService {
         // 跳数必须限制：图遍历是组合爆炸，5 跳可能返回几十万节点
         int d = Math.max(1, Math.min(depth, 3));
 
+        // 先按行数封顶再 collect：不然 [*3] 在大图上会把整张图拉进内存
         String cypher = String.format("""
                 MATCH path = (start {name: $name})-[*0..%d]-(other)
                 UNWIND nodes(path) AS n
                 WITH DISTINCT n
                 WHERE %s
+                LIMIT $maxRows
                 RETURN collect(n) AS nodes
                 """, d, visibleEntity("n"));
 
         Map<String, Object> row = neo4jClient.query(cypher)
                 .bind(name).to("name")
+                .bind(MAX_GRAPH_NODES * 4).to("maxRows")
                 .fetch()
                 .one()
                 .orElse(null);
@@ -301,7 +321,39 @@ public class Neo4jGraphService {
         @SuppressWarnings("unchecked")
         List<Node> nodes = (List<Node>) row.get("nodes");
 
-        return buildGraph(nodes, fetchRelationshipsBetween(nodes));
+        GraphVO graph = buildGraph(nodes, fetchRelationshipsBetween(nodes));
+        graph.setTotalNodes(graph.getNodes().size());
+        if (graph.getNodes().size() > MAX_GRAPH_NODES) {
+            truncateTo(graph, MAX_GRAPH_NODES);
+        }
+        return graph;
+    }
+
+    /**
+     * 只保留关联度最高的 max 个节点，并丢掉两端不都在结果集里的边。
+     * 度数高的是"枢纽概念"，截断时优先保留它们；孤立节点下钻时再单独看。
+     */
+    private void truncateTo(GraphVO graph, int max) {
+        List<GraphNodeVO> kept = graph.getNodes().stream()
+                .sorted(Comparator.comparingInt(GraphNodeVO::getDegree).reversed())
+                .limit(max)
+                .toList();
+
+        Set<String> keptIds = new HashSet<>();
+        for (GraphNodeVO node : kept) {
+            keptIds.add(node.getId());
+        }
+
+        List<GraphEdgeVO> edges = new ArrayList<>();
+        for (GraphEdgeVO edge : graph.getEdges()) {
+            if (keptIds.contains(edge.getSource()) && keptIds.contains(edge.getTarget())) {
+                edges.add(edge);
+            }
+        }
+
+        graph.setNodes(new ArrayList<>(kept));
+        graph.setEdges(edges);
+        graph.setTruncated(true);
     }
 
     // ==================== 查询：节点详情 ====================
@@ -552,5 +604,10 @@ public class Neo4jGraphService {
                 .one()
                 .map(r -> ((Number) r.get("c")).longValue())
                 .orElse(0L);
+    }
+
+    /** 图谱里实体节点总数（不含 Document） */
+    private long countEntities() {
+        return countOne("MATCH (n) WHERE " + visibleEntity("n") + " RETURN count(n) AS c");
     }
 }
