@@ -7,6 +7,7 @@ import com.pkq.knowledgegraph.controller.GraphController;
 import com.pkq.knowledgegraph.controller.NoteController;
 import com.pkq.knowledgegraph.controller.ParseController;
 import com.pkq.knowledgegraph.controller.PromptController;
+import com.pkq.knowledgegraph.controller.UserController;
 import org.junit.jupiter.api.Test;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
