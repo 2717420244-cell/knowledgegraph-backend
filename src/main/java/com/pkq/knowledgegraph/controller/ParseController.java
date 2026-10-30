@@ -6,6 +6,7 @@ import com.pkq.knowledgegraph.model.vo.NoteVO;
 import com.pkq.knowledgegraph.model.vo.ParseResultVO;
 import com.pkq.knowledgegraph.model.vo.Result;
 import com.pkq.knowledgegraph.security.UserPrincipal;
+import com.pkq.knowledgegraph.service.EntityNormalizer;
 import com.pkq.knowledgegraph.service.LlmExtractionService;
 import com.pkq.knowledgegraph.service.Neo4jGraphService;
 import com.pkq.knowledgegraph.service.NoteService;
@@ -22,6 +23,7 @@ public class ParseController {
     private final NoteService noteService;
     private final LlmExtractionService llmExtractionService;
     private final Neo4jGraphService neo4jGraphService;
+    private final EntityNormalizer entityNormalizer;
 
     /**
      * 触发笔记解析：抽取实体关系写入 Neo4j。
@@ -45,6 +47,10 @@ public class ParseController {
             //    顺序很关键：先抽取成功，再动旧图。
             //    如果先清图再抽取，LLM 超时/失败会把已有图谱清空却写不回新数据。
             ExtractionResult extraction = llmExtractionService.extract(note.getContent());
+
+            // 3.5 实体归一化：「RAG / RAG 技术 / 检索增强生成」写库前合并成一个节点，
+            //     否则图谱里同一个概念会裂成好几个，边也连不上
+            extraction = entityNormalizer.normalize(extraction);
 
             // 4. 清掉上一次解析留下的痕迹（Document 的 CONTAINS 边 + 无人引用的孤儿实体）
             //    否则编辑过的笔记重解析后，旧实体会一直连着这篇笔记
