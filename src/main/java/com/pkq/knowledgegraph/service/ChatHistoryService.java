@@ -129,6 +129,7 @@ public class ChatHistoryService {
         EvidenceSnapshot snapshot = fromJson(ai.getSourcesJson());
         if (snapshot != null) {
             vo.setPaths(snapshot.getPaths());
+            vo.setChains(snapshot.getChains());
             vo.setSources(snapshot.getSources());
             vo.setHitEntities(snapshot.getHitEntities());
             vo.setHasEvidence(snapshot.isHasEvidence());

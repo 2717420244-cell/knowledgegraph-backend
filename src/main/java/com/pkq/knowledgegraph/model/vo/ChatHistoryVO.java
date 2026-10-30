@@ -24,6 +24,9 @@ public class ChatHistoryVO {
 
     private List<RelationPath> paths = new ArrayList<>();
 
+    /** 完整链路（旧数据没有这个字段，前端按 paths 兜底显示） */
+    private List<GraphPath> chains = new ArrayList<>();
+
     private List<SourceRef> sources = new ArrayList<>();
 
     private List<String> hitEntities = new ArrayList<>();

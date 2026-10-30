@@ -9,6 +9,7 @@ import org.springframework.data.neo4j.core.Neo4jClient;
 import org.springframework.stereotype.Service;
 import com.pkq.knowledgegraph.mapper.NoteMapper;
 import com.pkq.knowledgegraph.model.entity.Note;
+import com.pkq.knowledgegraph.model.vo.GraphPath;
 import com.pkq.knowledgegraph.model.vo.RelationPath;
 import com.pkq.knowledgegraph.model.vo.SourceRef;
 import com.pkq.knowledgegraph.model.vo.ChatResponse;
@@ -25,10 +26,14 @@ public class GraphRagService {
     private final ObjectMapper objectMapper;
     private final NoteMapper noteMapper;
 
-    /** 最多取多少条关系路径进 Prompt */
-    private static final int MAX_PATHS = 30;
-    /** 每个实体最多收集多少条路径 */
-    private static final int PATHS_PER_ENTITY = 20;
+    /** 最多取多少条关系链路进 Prompt */
+    private static final int MAX_CHAINS = 30;
+    /** 每个实体最多收集多少条链路 */
+    private static final int CHAINS_PER_ENTITY = 20;
+
+    /** 只从实体节点出发找链路（Document 是记录来源用的，不是知识概念） */
+    private static final String ENTITY_LABEL_PREDICATE =
+            "any(l IN labels(start) WHERE l IN ['Concept', 'Person', 'Event'])";
     /** 每篇笔记最多取几段原文进 Prompt */
     private static final int MAX_SNIPPETS_PER_NOTE = 2;
     /** Prompt 里原文片段的总字数上限，防止撑爆上下文 */
@@ -60,8 +65,10 @@ public class GraphRagService {
         response.setHitEntities(entities);
         log.info("从问题识别出实体: {}", entities);
 
-        // 2. 图谱检索：收集关系路径
-        List<RelationPath> paths = collectPaths(entities, PATHS_PER_ENTITY);
+        // 2. 图谱检索：收集完整链路（保留顺序），再拍平成边供前端列表展示
+        List<GraphPath> chains = collectChains(entities, CHAINS_PER_ENTITY);
+        List<RelationPath> paths = flattenEdges(chains);
+        response.setChains(chains);
         response.setPaths(paths);
 
         // 3. 收集路径里涉及的所有节点名
@@ -87,12 +94,12 @@ public class GraphRagService {
         }
 
         // 6. 组装上下文并生成答案
-        String prompt = buildPrompt(question, paths, response.getSources());
+        String prompt = buildPrompt(question, chains, response.getSources());
         String answer = chatLanguageModel.generate(prompt);
         response.setAnswer(answer);
 
-        log.info("问答完成: 实体={}, 路径={}, 来源={}",
-                entities.size(), paths.size(), response.getSources().size());
+        log.info("问答完成: 实体={}, 链路={}, 关系={}, 来源={}",
+                entities.size(), chains.size(), paths.size(), response.getSources().size());
         return response;
     }
 
@@ -114,33 +121,81 @@ public class GraphRagService {
         }
     }
 
-    private List<RelationPath> collectPaths(List<String> entities, int limit) {
-        List<RelationPath> paths = new ArrayList<>();
+    /**
+     * 从命中实体出发，按完整链路取关系（最多两跳）。
+     *
+     * <p>之前是 {@code UNWIND relationships(path)} 把路径拍平成边集，丢掉顺序后
+     * 「RAG -[依赖]-> 向量检索 -[相关]-> Embedding」变成三条互不相干的边，
+     * 模型无法判断哪个是中间环节。这里改为按整条链路返回、按链路文本去重。
+     */
+    private List<GraphPath> collectChains(List<String> entities, int limit) {
+        List<GraphPath> chains = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
 
         for (String name : entities) {
             try {
                 neo4jClient.query("""
                                 MATCH path = (start {name: $name})-[*1..2]-(other)
-                                UNWIND relationships(path) AS r
-                                RETURN DISTINCT
-                                       coalesce(startNode(r).name, startNode(r).title) AS source,
-                                       type(r) AS relation,
-                                       coalesce(endNode(r).name, endNode(r).title) AS target
+                                WHERE %s
+                                RETURN [r IN relationships(path) |
+                                        type(r) + '|' +
+                                        coalesce(startNode(r).name, startNode(r).title, '') + '|' +
+                                        coalesce(endNode(r).name, endNode(r).title, '')] AS rels
                                 LIMIT $limit
-                                """)
+                                """.formatted(ENTITY_LABEL_PREDICATE))
                         .bind(name).to("name")
                         .bind(limit).to("limit")
                         .fetch()
                         .all()
-                        .forEach(row -> paths.add(new RelationPath(
-                                String.valueOf(row.get("source")),
-                                String.valueOf(row.get("relation")),
-                                String.valueOf(row.get("target")))));
+                        .forEach(row -> addChain(chains, seen, row.get("rels")));
             } catch (Exception e) {
                 log.warn("实体 [{}] 子图提取失败: {}", name, e.getMessage());
             }
         }
-        return paths;
+        return chains.size() > MAX_CHAINS ? new ArrayList<>(chains.subList(0, MAX_CHAINS)) : chains;
+    }
+
+    /** 解析一行 Cypher 结果（形如 ["TYPE|A|B", "TYPE|B|C"]），拼成链路并去重 */
+    private void addChain(List<GraphPath> chains, Set<String> seen, Object rels) {
+        if (!(rels instanceof Collection<?> rows) || rows.isEmpty()) {
+            return;
+        }
+        List<RelationPath> edges = new ArrayList<>();
+        for (Object item : rows) {
+            String[] parts = String.valueOf(item).split("\\|", -1);
+            if (parts.length != 3) {
+                continue;
+            }
+            String relation = parts[0].trim();
+            String source = parts[1].trim();
+            String target = parts[2].trim();
+            if (source.isEmpty() || target.isEmpty() || source.equals(target)) {
+                continue;
+            }
+            // CONTAINS 是「笔记包含实体」的记录边，属于来源信息，不是知识关系
+            if ("CONTAINS".equals(relation)) {
+                return;
+            }
+            edges.add(new RelationPath(source, relation, target));
+        }
+        if (edges.isEmpty()) {
+            return;
+        }
+        GraphPath chain = GraphPath.of(edges);
+        if (seen.add(chain.getText())) {
+            chains.add(chain);
+        }
+    }
+
+    /** 链路拍平成边（去重后仍按发现顺序），给前端表格和来源节点集合用 */
+    private List<RelationPath> flattenEdges(List<GraphPath> chains) {
+        Map<String, RelationPath> unique = new LinkedHashMap<>();
+        for (GraphPath chain : chains) {
+            for (RelationPath edge : chain.getEdges()) {
+                unique.putIfAbsent(edge.getSource() + "|" + edge.getRelation() + "|" + edge.getTarget(), edge);
+            }
+        }
+        return new ArrayList<>(unique.values());
     }
 
     /**
@@ -219,15 +274,15 @@ public class GraphRagService {
         return sources;
     }
 
-    private String buildPrompt(String question, List<RelationPath> paths, List<SourceRef> sources) {
+    private String buildPrompt(String question, List<GraphPath> chains, List<SourceRef> sources) {
         StringBuilder sb = new StringBuilder();
         sb.append("你是一个知识图谱问答助手。请基于下面从知识图谱中检索到的信息回答用户的问题。\n\n");
 
-        sb.append("【知识图谱中的关系】\n");
-        if (paths.isEmpty()) {
-            sb.append("（未检索到相关关系）\n");
+        sb.append("【知识图谱中的关系链路】\n");
+        if (chains.isEmpty()) {
+            sb.append("（未检索到相关链路）\n");
         } else {
-            paths.stream().limit(MAX_PATHS).forEach(p -> sb.append(p.toText()).append('\n'));
+            chains.stream().limit(MAX_CHAINS).forEach(c -> sb.append(c.getText()).append('\n'));
         }
 
         sb.append("\n【相关笔记原文】\n");
@@ -255,7 +310,7 @@ public class GraphRagService {
         sb.append("""
 
                 【回答要求】
-                1. 优先使用上面图谱中的关系和笔记信息作答
+                1. 优先使用上面图谱中的关系链路和笔记原文作答
                 2. 图谱信息不足时，可以结合你的知识补充，但要明确说明"以下内容来自通用知识"
                 3. 回答控制在 300 字以内，条理清晰
                 4. 回答结束后，另起一行列出你参考了图谱中的哪些实体，格式：【参考实体】RAG、向量检索

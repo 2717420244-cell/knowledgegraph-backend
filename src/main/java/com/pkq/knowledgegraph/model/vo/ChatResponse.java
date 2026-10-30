@@ -12,8 +12,14 @@ public class ChatResponse {
     /** LLM 生成的答案 */
     private String answer;
 
-    /** 本次问答用到的图谱关系路径 */
+    /** 本次问答用到的图谱关系路径（拍平成边，前端表格展示用） */
     private List<RelationPath> paths = new ArrayList<>();
+
+    /**
+     * 本次问答用到的完整链路（边按顺序串起来）。
+     * 与 paths 是同一批数据的两种视角：paths 便于列表展示，chains 保留顺序供模型推导。
+     */
+    private List<GraphPath> chains = new ArrayList<>();
 
     /** 引用来源（笔记） */
     private List<SourceRef> sources = new ArrayList<>();
