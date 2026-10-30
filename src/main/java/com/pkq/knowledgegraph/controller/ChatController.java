@@ -40,7 +40,7 @@ public class ChatController {
 
         long startedAt = System.currentTimeMillis();
 
-        ChatResponse response = graphRagService.answer(request.getQuestion());
+        ChatResponse response = graphRagService.answer(userId, request.getQuestion());
 
         // 存历史是「顺手记一笔」，失败了也不能让用户拿不到答案
         try {

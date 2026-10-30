@@ -68,10 +68,10 @@ public class ParseController {
 
             // 5. 清掉上一次解析留下的痕迹（Document 的 CONTAINS 边 + 无人引用的孤儿实体）
             //    否则编辑过的笔记重解析后，旧实体会一直连着这篇笔记
-            neo4jGraphService.clearNoteGraph(id);
+            neo4jGraphService.clearNoteGraph(id, userId);
 
             // 6. 写入 Neo4j
-            int edgeCount = neo4jGraphService.saveGraph(id, note.getTitle(), extraction);
+            int edgeCount = neo4jGraphService.saveGraph(id, note.getTitle(), extraction, userId);
 
             // 7. 更新笔记状态
             noteService.markParsed(id, userId);

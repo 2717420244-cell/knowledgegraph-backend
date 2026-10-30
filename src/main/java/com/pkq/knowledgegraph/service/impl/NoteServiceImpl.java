@@ -88,7 +88,7 @@ public class NoteServiceImpl implements NoteService {
             throw new BusinessException(409, "笔记正在解析中，等解析结束后再删除");
         }
 
-        neo4jGraphService.deleteNoteGraph(noteId);   // 先清图谱（Document+CONTAINS+孤儿实体）
+        neo4jGraphService.deleteNoteGraph(noteId, userId);   // 先清图谱（Document+CONTAINS+孤儿实体）
         noteMapper.deleteById(noteId);
         log.info("笔记删除成功（含图谱级联清理）, id={}", noteId);
     }

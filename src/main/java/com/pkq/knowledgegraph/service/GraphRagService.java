@@ -57,7 +57,7 @@ public class GraphRagService {
      * GraphRAG 主流程：
      * 问题 → 抽实体 → 图谱检索 → 查来源 → 组装上下文 → LLM 生成
      */
-    public ChatResponse answer(String question) {
+    public ChatResponse answer(Long userId, String question) {
         ChatResponse response = new ChatResponse();
 
         // 1. 从问题里定位入口实体
@@ -66,7 +66,7 @@ public class GraphRagService {
         log.info("从问题识别出实体: {}", entities);
 
         // 2. 图谱检索：收集完整链路（保留顺序），再拍平成边供前端列表展示
-        List<GraphPath> chains = collectChains(entities, CHAINS_PER_ENTITY);
+        List<GraphPath> chains = collectChains(entities, CHAINS_PER_ENTITY, userId);
         List<RelationPath> paths = flattenEdges(chains);
         response.setChains(chains);
         response.setPaths(paths);
@@ -79,8 +79,8 @@ public class GraphRagService {
         }
 
         // 4. 查来源笔记，并把命中实体在正文里定位成原文片段（轻量句级溯源）
-        response.setSources(findSources(nodeNames));
-        fillSnippets(response.getSources());
+        response.setSources(findSources(nodeNames, userId));
+        fillSnippets(response.getSources(), userId);
 
         // 5. 图谱里什么都没有：直接明说，不调 LLM
         //    图谱查不到还让模型答，答案全靠通用知识，却仍然带"引用来源"框，
@@ -128,15 +128,16 @@ public class GraphRagService {
      * 「RAG -[依赖]-> 向量检索 -[相关]-> Embedding」变成三条互不相干的边，
      * 模型无法判断哪个是中间环节。这里改为按整条链路返回、按链路文本去重。
      */
-    private List<GraphPath> collectChains(List<String> entities, int limit) {
+    private List<GraphPath> collectChains(List<String> entities, int limit, Long userId) {
         List<GraphPath> chains = new ArrayList<>();
         Set<String> seen = new HashSet<>();
 
         for (String name : entities) {
             try {
                 neo4jClient.query("""
-                                MATCH path = (start {name: $name})-[*1..2]-(other)
+                                MATCH path = (start {name: $name, ownerId: $ownerId})-[*1..2]-(other)
                                 WHERE %s
+                                  AND all(x IN nodes(path) WHERE x.ownerId = $ownerId)
                                 RETURN [r IN relationships(path) |
                                         type(r) + '|' +
                                         coalesce(startNode(r).name, startNode(r).title, '') + '|' +
@@ -144,6 +145,7 @@ public class GraphRagService {
                                 LIMIT $limit
                                 """.formatted(ENTITY_LABEL_PREDICATE))
                         .bind(name).to("name")
+                        .bind(userId).to("ownerId")
                         .bind(limit).to("limit")
                         .fetch()
                         .all()
@@ -204,7 +206,7 @@ public class GraphRagService {
      * <p>图谱只记了实体与关系，答案要能落到具体句子才算溯源；
      * 这里用实体名在正文里做字符串定位，不需要分块表与向量库。
      */
-    private void fillSnippets(List<SourceRef> sources) {
+    private void fillSnippets(List<SourceRef> sources, Long userId) {
         for (SourceRef ref : sources) {
             if (ref.getNoteId() == null) {
                 continue;
@@ -212,6 +214,13 @@ public class GraphRagService {
             try {
                 Note note = noteMapper.selectById(ref.getNoteId());
                 if (note == null || note.getContent() == null || note.getContent().isBlank()) {
+                    continue;
+                }
+                // 双保险：图谱已按 ownerId 过滤，这里再核一次笔记归属，
+                // 避免历史上共享池时期留下的脏边把别人的正文带进 Prompt
+                if (note.getUserId() != null && !note.getUserId().equals(userId)) {
+                    log.warn("跳过非本人笔记的片段定位: noteId={}, owner={}, current={}",
+                            ref.getNoteId(), note.getUserId(), userId);
                     continue;
                 }
                 List<SnippetLocator.Snippet> hits =
@@ -244,18 +253,19 @@ public class GraphRagService {
         }
     }
 
-    private List<SourceRef> findSources(Set<String> nodeNames) {
+    private List<SourceRef> findSources(Set<String> nodeNames, Long userId) {
         if (nodeNames.isEmpty()) {
             return List.of();
         }
 
         List<SourceRef> sources = new ArrayList<>();
         neo4jClient.query("""
-                        MATCH (d:Document)-[:CONTAINS]->(n)
+                        MATCH (d:Document {ownerId: $ownerId})-[:CONTAINS]->(n {ownerId: $ownerId})
                         WHERE n.name IN $names
                         RETURN DISTINCT d.id AS noteId, d.title AS title, collect(n.name) AS entities
                         """)
                 .bind(new ArrayList<>(nodeNames)).to("names")
+                .bind(userId).to("ownerId")
                 .fetch()
                 .all()
                 .forEach(row -> {

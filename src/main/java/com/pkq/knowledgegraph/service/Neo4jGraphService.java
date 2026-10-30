@@ -69,16 +69,20 @@ public class Neo4jGraphService {
      * 把一次抽取的结果写进 Neo4j。
      * 用 MERGE 语义：已存在的节点更新属性，不存在则创建，自动去重。
      *
+     * <p>所有实体都带 ownerId，去重键是 (name, ownerId) 而不是光看 name ——
+     * 两个用户都提到「RAG」不会合并成同一个节点，这是"个人知识图谱"能够
+     * 各自计算知识断层的前提。
+     *
      * @return 写入的关系条数
      */
-    public int saveGraph(Long noteId, String noteTitle, ExtractionResult result) {
+    public int saveGraph(Long noteId, String noteTitle, ExtractionResult result, Long ownerId) {
         if (result == null || result.getNodes() == null || result.getNodes().isEmpty()) {
             log.warn("抽取结果为空，跳过写入");
             return 0;
         }
 
         // 1. 先建这篇笔记对应的 Document 节点
-        mergeDocument(noteId, noteTitle);
+        mergeDocument(noteId, noteTitle, ownerId);
 
         // 2. 建实体节点
         List<GraphNode> nodes = result.getNodes();
@@ -86,13 +90,13 @@ public class Neo4jGraphService {
             if (node.getName() == null || node.getName().isBlank()) {
                 continue;
             }
-            mergeEntity(node);
+            mergeEntity(node, ownerId);
         }
 
         // 3. 建实体之间的关系
         int edgeCount = 0;
         for (GraphEdge edge : result.getEdges()) {
-            if (mergeRelation(edge)) {
+            if (mergeRelation(edge, ownerId)) {
                 edgeCount++;
             }
         }
@@ -102,7 +106,7 @@ public class Neo4jGraphService {
             if (node.getName() == null || node.getName().isBlank()) {
                 continue;
             }
-            linkNoteToEntity(noteId, node);
+            linkNoteToEntity(noteId, node, ownerId);
         }
 
         log.info("图谱写入完成: noteId={}, 实体={}, 关系={}",
@@ -110,43 +114,46 @@ public class Neo4jGraphService {
         return edgeCount;
     }
 
-    /** 笔记节点 */
-    private void mergeDocument(Long noteId, String title) {
+    /** 笔记节点。id 是 MySQL 笔记主键，本身已全局唯一，ownerId 一并写上便于统计。 */
+    private void mergeDocument(Long noteId, String title, Long ownerId) {
         neo4jClient.query("""
                         MERGE (d:Document {id: $noteId})
-                        SET d.title = $title, d.type = 'markdown'
+                        SET d.title = $title, d.type = 'markdown', d.ownerId = $ownerId
                         """)
                 .bind(noteId).to("noteId")
                 .bind(title).to("title")
+                .bind(ownerId).to("ownerId")
                 .run();
     }
 
     /** 实体节点。标签走白名单，防止大模型输出污染 Cypher。 */
-    private void mergeEntity(GraphNode node) {
+    private void mergeEntity(GraphNode node, Long ownerId) {
         String label = safeLabel(node.getType());
         String cypher = String.format("""
-                MERGE (n:%s {name: $name})
+                MERGE (n:%s {name: $name, ownerId: $ownerId})
                 SET n.description = $description
                 """, label);
 
         neo4jClient.query(cypher)
                 .bind(node.getName()).to("name")
                 .bind(node.getDescription()).to("description")
+                .bind(ownerId).to("ownerId")
                 .run();
     }
 
     /** 实体间关系。关系类型同样走白名单。 */
-    private boolean mergeRelation(GraphEdge edge) {
+    private boolean mergeRelation(GraphEdge edge, Long ownerId) {
         String relation = safeRelation(edge.getRelation());
 
         String cypher = String.format("""
-                MATCH (a {name: $source}), (b {name: $target})
+                MATCH (a {name: $source, ownerId: $ownerId}), (b {name: $target, ownerId: $ownerId})
                 MERGE (a)-[r:%s]->(b)
                 """, relation);
 
         neo4jClient.query(cypher)
                 .bind(edge.getSource()).to("source")
                 .bind(edge.getTarget()).to("target")
+                .bind(ownerId).to("ownerId")
                 .run();
 
         return true;
@@ -156,11 +163,11 @@ public class Neo4jGraphService {
 
     /**
      * 删除一篇笔记在图谱里的全部痕迹（用于「删除笔记」）。
-     * 实际清理逻辑在 {@link #clearNoteGraph(Long)}，这里只是语义化入口。
+     * 实际清理逻辑在 {@link #clearNoteGraph(Long, Long)}，这里只是语义化入口。
      */
-    public void deleteNoteGraph(Long noteId) {
-        clearNoteGraph(noteId);
-        log.info("笔记图谱已级联删除: noteId={}", noteId);
+    public void deleteNoteGraph(Long noteId, Long ownerId) {
+        clearNoteGraph(noteId, ownerId);
+        log.info("笔记图谱已级联删除: noteId={}, ownerId={}", noteId, ownerId);
     }
 
     /**
@@ -184,37 +191,42 @@ public class Neo4jGraphService {
      * 注意调用顺序：必须先删 Document 再清孤儿——
      * 孤儿判定依赖「没有 CONTAINS 指向它」，Document 还在时判定结果不对。
      */
-    public void clearNoteGraph(Long noteId) {
-        // 1. 删 Document 节点及其 CONTAINS 出边
+    public void clearNoteGraph(Long noteId, Long ownerId) {
+        // 1. 删 Document 节点及其 CONTAINS 出边（id 全局唯一，带上 ownerId 只是保险）
         neo4jClient.query("""
-                        MATCH (d:Document {id: $noteId})
+                        MATCH (d:Document {id: $noteId, ownerId: $ownerId})
                         DETACH DELETE d
                         """)
                 .bind(noteId).to("noteId")
+                .bind(ownerId).to("ownerId")
                 .run();
 
-        // 2. 清孤儿实体：只清理实体标签（不含 Document），且已无任何笔记 CONTAINS 它
-        //    DETACH DELETE 会连带删掉孤儿实体与其他实体之间的关系
+        // 2. 清孤儿实体：只清理实体标签（不含 Document），且已无任何笔记 CONTAINS 它。
+        //    限定 ownerId：别人的孤儿不该由我这次解析顺手清掉——
+        //    全局 MERGE 时代这是"清理共享池"，按用户隔离后就是越界删除。
         neo4jClient.query("""
                         MATCH (n)
                         WHERE any(l IN labels(n) WHERE l IN ['Concept', 'Person', 'Event'])
+                          AND n.ownerId = $ownerId
                           AND NOT ()-[:CONTAINS]->(n)
                         DETACH DELETE n
                         """)
+                .bind(ownerId).to("ownerId")
                 .run();
     }
 
     /** 笔记 CONTAINS 实体 */
-    private void linkNoteToEntity(Long noteId, GraphNode node) {
+    private void linkNoteToEntity(Long noteId, GraphNode node, Long ownerId) {
         String label = safeLabel(node.getType());
         String cypher = String.format("""
-                MATCH (d:Document {id: $noteId}), (n:%s {name: $name})
+                MATCH (d:Document {id: $noteId}), (n:%s {name: $name, ownerId: $ownerId})
                 MERGE (d)-[:CONTAINS]->(n)
                 """, label);
 
         neo4jClient.query(cypher)
                 .bind(noteId).to("noteId")
                 .bind(node.getName()).to("name")
+                .bind(ownerId).to("ownerId")
                 .run();
     }
 
@@ -263,18 +275,19 @@ public class Neo4jGraphService {
      * 力导向图在几百个节点以上就开始卡（每帧要算 O(n²) 的斥力），
      * 与其等浏览器假死，不如少画一些、告诉用户可以双击下钻。
      */
-    public GraphVO getOverview(int limit) {
+    public GraphVO getOverview(int limit, Long ownerId) {
         int size = Math.max(1, Math.min(limit, MAX_GRAPH_NODES));
 
         List<Node> nodes = neo4jClient.query("""
                         MATCH (n)
-                        WHERE %s
+                        WHERE %s AND n.ownerId = $ownerId
                         WITH n, size([(n)--() | 1]) AS deg
                         ORDER BY deg DESC
                         RETURN n AS n
                         LIMIT $limit
                         """.formatted(visibleEntity("n")))
                 .bind(size).to("limit")
+                .bind(ownerId).to("ownerId")
                 .fetch()
                 .all()
                 .stream()
@@ -282,7 +295,7 @@ public class Neo4jGraphService {
                 .toList();
 
         GraphVO graph = buildGraph(nodes, fetchRelationshipsBetween(nodes));
-        graph.setTotalNodes((int) countEntities());
+        graph.setTotalNodes((int) countEntities(ownerId));
         graph.setTruncated(graph.getTotalNodes() > graph.getNodes().size());
         return graph;
     }
@@ -293,13 +306,13 @@ public class Neo4jGraphService {
      * 以某个实体为中心，向外扩展 depth 跳，取子图。
      * 这是 D3 "双击节点展开" 功能的后端实现。
      */
-    public GraphVO getSubgraph(String name, int depth) {
+    public GraphVO getSubgraph(String name, int depth, Long ownerId) {
         // 跳数必须限制：图遍历是组合爆炸，5 跳可能返回几十万节点
         int d = Math.max(1, Math.min(depth, 3));
 
         // 先按行数封顶再 collect：不然 [*3] 在大图上会把整张图拉进内存
         String cypher = String.format("""
-                MATCH path = (start {name: $name})-[*0..%d]-(other)
+                MATCH path = (start {name: $name, ownerId: $ownerId})-[*0..%d]-(other)
                 UNWIND nodes(path) AS n
                 WITH DISTINCT n
                 WHERE %s
@@ -309,6 +322,7 @@ public class Neo4jGraphService {
 
         Map<String, Object> row = neo4jClient.query(cypher)
                 .bind(name).to("name")
+                .bind(ownerId).to("ownerId")
                 .bind(MAX_GRAPH_NODES * 4).to("maxRows")
                 .fetch()
                 .one()
@@ -358,10 +372,11 @@ public class Neo4jGraphService {
 
     // ==================== 查询：节点详情 ====================
 
-    public GraphNodeDetailVO getNodeDetail(String name) {
+    public GraphNodeDetailVO getNodeDetail(String name, Long ownerId) {
         Map<String, Object> nodeRow = neo4jClient
-                .query("MATCH (n {name: $name}) RETURN n AS node LIMIT 1")
+                .query("MATCH (n {name: $name, ownerId: $ownerId}) RETURN n AS node LIMIT 1")
                 .bind(name).to("name")
+                .bind(ownerId).to("ownerId")
                 .fetch()
                 .one()
                 .orElse(null);
@@ -380,7 +395,7 @@ public class Neo4jGraphService {
 
         // 出边和入边（只列实体邻居，Document 由下面的「出自笔记」单独展示）
         neo4jClient.query("""
-                        MATCH (n {name: $name})-[r]-(m)
+                        MATCH (n {name: $name, ownerId: $ownerId})-[r]-(m)
                         WHERE %s
                         RETURN type(r) AS relation,
                                startNode(r) = n AS outgoing,
@@ -388,6 +403,7 @@ public class Neo4jGraphService {
                                labels(m)[0] AS otherLabel
                         """.formatted(visibleEntity("m")))
                 .bind(name).to("name")
+                .bind(ownerId).to("ownerId")
                 .fetch()
                 .all()
                 .forEach(r -> {
@@ -401,10 +417,11 @@ public class Neo4jGraphService {
 
         // 出自哪篇笔记（Document -CONTAINS-> 本节点）
         neo4jClient.query("""
-                        MATCH (d:Document)-[:CONTAINS]->(n {name: $name})
+                        MATCH (d:Document)-[:CONTAINS]->(n {name: $name, ownerId: $ownerId})
                         RETURN d.id AS noteId, d.title AS title
                         """)
                 .bind(name).to("name")
+                .bind(ownerId).to("ownerId")
                 .fetch()
                 .all()
                 .forEach(r -> {
@@ -422,14 +439,16 @@ public class Neo4jGraphService {
 
     // ==================== 查询：关键词搜索节点 ====================
 
-    public List<GraphNodeVO> searchNodes(String keyword, int limit) {
+    public List<GraphNodeVO> searchNodes(String keyword, int limit, Long ownerId) {
         List<Node> nodes = neo4jClient.query("""
                         MATCH (n)
-                        WHERE toLower(coalesce(n.name, '')) CONTAINS toLower($keyword)
+                        WHERE n.ownerId = $ownerId
+                          AND toLower(coalesce(n.name, '')) CONTAINS toLower($keyword)
                         RETURN n AS n
                         LIMIT $limit
                         """)
                 .bind(keyword).to("keyword")
+                .bind(ownerId).to("ownerId")
                 .bind(limit).to("limit")
                 .fetch()
                 .all()
@@ -442,38 +461,42 @@ public class Neo4jGraphService {
 
     // ==================== 查询：统计（仪表盘）====================
 
-    public GraphStatsVO getStats() {
+    public GraphStatsVO getStats(Long ownerId) {
         GraphStatsVO stats = new GraphStatsVO();
 
         // 口径统一：节点只数实体，边不算 CONTAINS（笔记→实体），否则看板里
         // 会多出一类「Document 节点」和「CONTAINS 关系」，数字也对不上正文字数
         stats.setNodeCount(countOne("""
                 MATCH (n)
-                WHERE %s
+                WHERE %s AND n.ownerId = $ownerId
                 RETURN count(n) AS c
-                """.formatted(visibleEntity("n"))));
+                """.formatted(visibleEntity("n")), ownerId));
         stats.setRelationCount(countOne("""
-                MATCH ()-[r]->()
+                MATCH (a)-[r]->(b)
                 WHERE type(r) <> 'CONTAINS'
+                  AND a.ownerId = $ownerId AND b.ownerId = $ownerId
                 RETURN count(r) AS c
-                """));
+                """, ownerId));
         stats.setIsolatedNodeCount(countOne("""
                 MATCH (n)
                 WHERE %s
+                  AND n.ownerId = $ownerId
                   AND NOT (n)--()
                 RETURN count(n) AS c
-                """.formatted(visibleEntity("n"))));
+                """.formatted(visibleEntity("n")), ownerId));
 
         List<GraphStatsVO.TopNode> topNodes = new ArrayList<>();
         neo4jClient.query("""
                         MATCH (n)
                         WHERE EXISTS { MATCH (n)-[r]-() RETURN count(r) > 0 }
                           AND %s
+                          AND n.ownerId = $ownerId
                         RETURN n.name AS name, labels(n)[0] AS label,
                                count { (n)--() } AS degree
                         ORDER BY degree DESC, name ASC
                         LIMIT 10
                         """.formatted(visibleEntity("n")))
+                .bind(ownerId).to("ownerId")
                 .fetch()
                 .all()
                 .forEach(r -> {
@@ -488,10 +511,11 @@ public class Neo4jGraphService {
         List<GraphStatsVO.LabelCount> labelStats = new ArrayList<>();
         neo4jClient.query("""
                         MATCH (n)
-                        WHERE %s
+                        WHERE %s AND n.ownerId = $ownerId
                         RETURN labels(n)[0] AS label, count(*) AS cnt
                         ORDER BY cnt DESC
                         """.formatted(visibleEntity("n")))
+                .bind(ownerId).to("ownerId")
                 .fetch()
                 .all()
                 .forEach(r -> {
@@ -504,11 +528,13 @@ public class Neo4jGraphService {
 
         List<GraphStatsVO.RelationCount> relationStats = new ArrayList<>();
         neo4jClient.query("""
-                        MATCH ()-[r]->()
+                        MATCH (a)-[r]->(b)
                         WHERE type(r) <> 'CONTAINS'
+                          AND a.ownerId = $ownerId AND b.ownerId = $ownerId
                         RETURN type(r) AS relation, count(*) AS cnt
                         ORDER BY cnt DESC
                         """)
+                .bind(ownerId).to("ownerId")
                 .fetch()
                 .all()
                 .forEach(r -> {
@@ -598,16 +624,18 @@ public class Neo4jGraphService {
         return v.isNull() ? null : v.asString();
     }
 
-    private long countOne(String cypher) {
+    private long countOne(String cypher, Long ownerId) {
         return neo4jClient.query(cypher)
+                .bind(ownerId).to("ownerId")
                 .fetch()
                 .one()
                 .map(r -> ((Number) r.get("c")).longValue())
                 .orElse(0L);
     }
 
-    /** 图谱里实体节点总数（不含 Document） */
-    private long countEntities() {
-        return countOne("MATCH (n) WHERE " + visibleEntity("n") + " RETURN count(n) AS c");
+    /** 图谱里实体节点总数（不含 Document），只看该用户自己的 */
+    private long countEntities(Long ownerId) {
+        return countOne("MATCH (n) WHERE " + visibleEntity("n")
+                + " AND n.ownerId = $ownerId RETURN count(n) AS c", ownerId);
     }
 }
