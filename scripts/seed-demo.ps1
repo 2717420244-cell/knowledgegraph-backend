@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     预置演示账号与示例数据（P0-6）。
 
@@ -70,7 +70,7 @@ function Invoke-Api {
         TimeoutSec  = $TimeoutSec
     }
     if ($headers.Count -gt 0) { $request['Headers'] = $headers }
-    if ($null -ne $BodyJson) {
+    if (-not [string]::IsNullOrEmpty($BodyJson)) {
         $request['Body'] = [System.Text.Encoding]::UTF8.GetBytes($BodyJson)
         $request['ContentType'] = 'application/json; charset=utf-8'
     }
