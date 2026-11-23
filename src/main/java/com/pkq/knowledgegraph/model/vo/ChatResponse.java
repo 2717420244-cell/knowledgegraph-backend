@@ -36,6 +36,13 @@ public class ChatResponse {
     private boolean hasEvidence = true;
 
     /**
+     * 本次问答是否用上了同一会话的历史轮次。
+     * true 时前端在答案上方显示「结合上文」，让用户知道这个回答参考了前面的对话，
+     * 而不是只靠本轮检索到的图谱依据。
+     */
+    private boolean usedHistory = false;
+
+    /**
      * 本次问答落在哪个会话。
      * 新会话由后端创建后通过这里回传，前端据此把「新对话」标记为已有会话。
      */

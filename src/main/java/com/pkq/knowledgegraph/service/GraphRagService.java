@@ -13,6 +13,7 @@ import com.pkq.knowledgegraph.model.vo.GraphPath;
 import com.pkq.knowledgegraph.model.vo.RelationPath;
 import com.pkq.knowledgegraph.model.vo.SourceRef;
 import com.pkq.knowledgegraph.model.vo.ChatResponse;
+import com.pkq.knowledgegraph.model.vo.ChatTurn;
 
 import java.util.*;
 
@@ -39,6 +40,17 @@ public class GraphRagService {
     /** Prompt 里原文片段的总字数上限，防止撑爆上下文 */
     private static final int MAX_SNIPPET_CHARS_IN_PROMPT = 1200;
 
+    /** 最多带几轮上文进 Prompt（再多收益递减，只是多烧 token） */
+    public static final int HISTORY_TURNS = 3;
+    /** 上文里每个答案保留多少字（完整答案可达数百字，全部塞进去会挤掉图谱依据） */
+    private static final int HISTORY_ANSWER_MAX = 400;
+    /** 上文里每个问题保留多少字 */
+    private static final int HISTORY_QUESTION_MAX = 120;
+
+    /** 图谱无依据且没有上文时的固定话术：不调生成模型，避免无依据编造 */
+    private static final String REFUSAL_ANSWER = "未在知识图谱中找到与问题相关的信息。"
+            + "请先解析相关笔记，或换个与已有关联概念相关的问题。";
+
     private static final String ENTITY_PROMPT = """
             你是知识图谱问答系统的实体识别模块。
             从用户的问题中提取出涉及的知识实体名称，只输出 JSON，不要解释。
@@ -54,16 +66,28 @@ public class GraphRagService {
             """;
 
     /**
-     * GraphRAG 主流程：
-     * 问题 → 抽实体 → 图谱检索 → 查来源 → 组装上下文 → LLM 生成
+     * GraphRAG 主流程（单轮）：问题 → 抽实体 → 图谱检索 → 查来源 → 组装上下文 → LLM 生成
      */
     public ChatResponse answer(Long userId, String question) {
-        ChatResponse response = new ChatResponse();
+        return answer(userId, question, List.of());
+    }
 
-        // 1. 从问题里定位入口实体
-        List<String> entities = extractEntitiesFromQuestion(question);
+    /**
+     * GraphRAG 主流程（带多轮上文）：
+     * 问题 + 历史 → 抽实体 → 图谱检索 → 查来源 → 组装上下文 → LLM 生成
+     *
+     * @param history 同一会话最近几轮问答，按时间正序；为空表示单轮问答
+     */
+    public ChatResponse answer(Long userId, String question, List<ChatTurn> history) {
+        List<ChatTurn> turns = history == null ? List.of() : history;
+        ChatResponse response = new ChatResponse();
+        response.setUsedHistory(!turns.isEmpty());
+
+        // 1. 从问题里定位入口实体。追问（"它的缺点呢"）本身没有实体，
+        //    所以把上一轮问题一起交给抽取器，否则检索必然为空
+        List<String> entities = extractEntitiesFromQuestion(entityQueryFor(question, turns));
         response.setHitEntities(entities);
-        log.info("从问题识别出实体: {}", entities);
+        log.info("从问题识别出实体: {}, 上文轮数={}", entities, turns.size());
 
         // 2. 图谱检索：收集完整链路（保留顺序），再拍平成边供前端列表展示
         List<GraphPath> chains = collectChains(entities, CHAINS_PER_ENTITY, userId);
@@ -82,25 +106,46 @@ public class GraphRagService {
         response.setSources(findSources(nodeNames, userId));
         fillSnippets(response.getSources(), userId);
 
-        // 5. 图谱里什么都没有：直接明说，不调 LLM
-        //    图谱查不到还让模型答，答案全靠通用知识，却仍然带"引用来源"框，
-        //    观感上像是有溯源的 —— 这是最危险的一种幻觉。
-        if (paths.isEmpty() && response.getSources().isEmpty()) {
+        // 5. 图谱里什么都没有
+        boolean hasGraphEvidence = !paths.isEmpty() || !response.getSources().isEmpty();
+        if (!hasGraphEvidence) {
             response.setHasEvidence(false);
-            response.setAnswer("未在知识图谱中找到与问题相关的信息。"
-                    + "请先解析相关笔记，或换个与已有关联概念相关的问题。");
-            log.info("图谱无命中，直接拒答: question={}", question);
-            return response;
+            // 5.1 没有上文：和以前一样直接明说，不调 LLM。
+            //     图谱查不到还让模型答，答案全靠通用知识却仍带「引用来源」框，
+            //     观感上像是有溯源的 —— 这是最危险的一种幻觉。
+            if (turns.isEmpty()) {
+                response.setAnswer(REFUSAL_ANSWER);
+                log.info("图谱无命中且无上文，直接拒答: question={}", question);
+                return response;
+            }
+            // 5.2 有上文：追问本就可能检索不到新实体（"那它的缺点呢"），
+            //     继续生成，但 Prompt 里限定只能依据对话历史作答，并说明「依据来自上文」
+            log.info("图谱无命中，但有 {} 轮上文，改为依据上文作答: question={}", turns.size(), question);
         }
 
         // 6. 组装上下文并生成答案
-        String prompt = buildPrompt(question, chains, response.getSources());
+        String prompt = buildPrompt(question, chains, response.getSources(), turns, hasGraphEvidence);
         String answer = chatLanguageModel.generate(prompt);
         response.setAnswer(answer);
 
-        log.info("问答完成: 实体={}, 链路={}, 关系={}, 来源={}",
-                entities.size(), chains.size(), paths.size(), response.getSources().size());
+        log.info("问答完成: 实体={}, 链路={}, 关系={}, 来源={}, 上文={}, 图谱依据={}",
+                entities.size(), chains.size(), paths.size(), response.getSources().size(),
+                turns.size(), hasGraphEvidence);
         return response;
+    }
+
+    /**
+     * 组装实体抽取的输入。
+     *
+     * <p>追问里常常只有指代词（"它的缺点呢"），单看这一句抽不出实体；
+     * 拼上上一轮问题后，同一次模型调用就能把话题实体带出来，不额外增加调用次数。
+     */
+    private String entityQueryFor(String question, List<ChatTurn> history) {
+        if (history.isEmpty()) {
+            return question;
+        }
+        String previous = history.get(history.size() - 1).question();
+        return "上一轮问题：" + oneLine(previous, HISTORY_QUESTION_MAX) + "\n当前问题：" + question;
     }
 
     private List<String> extractEntitiesFromQuestion(String question) {
@@ -328,7 +373,8 @@ public class GraphRagService {
         return sources;
     }
 
-    private String buildPrompt(String question, List<GraphPath> chains, List<SourceRef> sources) {
+    private String buildPrompt(String question, List<GraphPath> chains, List<SourceRef> sources,
+                               List<ChatTurn> history, boolean hasGraphEvidence) {
         StringBuilder sb = new StringBuilder();
         sb.append("你是一个知识图谱问答助手。请基于下面从知识图谱中检索到的信息回答用户的问题。\n\n");
 
@@ -359,18 +405,40 @@ public class GraphRagService {
             }
         }
 
+        // 上文放在问题前面：模型读到问题之前，先知道「我们刚才在聊什么」
+        String historyBlock = PromptHistory.render(history, HISTORY_TURNS, HISTORY_QUESTION_MAX, HISTORY_ANSWER_MAX);
+        if (!historyBlock.isEmpty()) {
+            sb.append('\n').append(historyBlock);
+        }
+
         sb.append("\n【用户问题】\n").append(question).append('\n');
 
-        sb.append("""
+        List<String> rules = new ArrayList<>();
+        rules.add("优先使用上面图谱中的关系链路和笔记原文作答");
+        rules.add("图谱信息不足时，可以结合你的知识补充，但要明确说明\"以下内容来自通用知识\"");
+        if (!history.isEmpty() && !hasGraphEvidence) {
+            rules.add("本轮没有检索到图谱依据：只能依据【对话历史】作答，"
+                    + "开头注明\"依据来自上文\"，不要编造图谱中不存在的事实");
+        } else if (!history.isEmpty()) {
+            rules.add("用户的问题可能依赖【对话历史】里的指代（如\"它\"\"这个\"），先结合上文理解再作答");
+        }
+        rules.add("回答控制在 300 字以内，条理清晰");
+        if (hasGraphEvidence) {
+            rules.add("回答结束后，另起一行列出你参考了图谱中的哪些实体，格式：【参考实体】RAG、向量检索");
+        }
 
-                【回答要求】
-                1. 优先使用上面图谱中的关系链路和笔记原文作答
-                2. 图谱信息不足时，可以结合你的知识补充，但要明确说明"以下内容来自通用知识"
-                3. 回答控制在 300 字以内，条理清晰
-                4. 回答结束后，另起一行列出你参考了图谱中的哪些实体，格式：【参考实体】RAG、向量检索
-                """);
+        // 编号动态生成：有没有上文、有没有依据，条目数不同，写死会出现「1 2 4 5」
+        sb.append("\n【回答要求】\n");
+        for (int i = 0; i < rules.size(); i++) {
+            sb.append(i + 1).append(". ").append(rules.get(i)).append('\n');
+        }
 
         return sb.toString();
+    }
+
+    /** 压成单行并截断：历史答案里的换行/空白会把 Prompt 的结构搅乱 */
+    private String oneLine(String text, int max) {
+        return PromptHistory.oneLine(text, max);
     }
 
     /** 剥掉 ``` 围栏，截出纯 JSON */

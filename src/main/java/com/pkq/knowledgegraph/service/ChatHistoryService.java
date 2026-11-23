@@ -10,6 +10,7 @@ import com.pkq.knowledgegraph.model.entity.Conversation;
 import com.pkq.knowledgegraph.model.entity.Message;
 import com.pkq.knowledgegraph.model.vo.ChatHistoryVO;
 import com.pkq.knowledgegraph.model.vo.ChatResponse;
+import com.pkq.knowledgegraph.model.vo.ChatTurn;
 import com.pkq.knowledgegraph.model.vo.ConversationVO;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -177,6 +178,35 @@ public class ChatHistoryService {
                         .last("LIMIT " + (size * 2)));
         Collections.reverse(rows);
         return pair(rows);
+    }
+
+    /**
+     * 取某个会话最近 N 轮问答，按时间正序，用于把上文喂给模型（多轮对话）。
+     *
+     * <p>只给文字，不带依据快照：问题里常有「它的缺点呢」这种依赖上文的指代，
+     * 模型需要的是前一轮问了什么、答了什么，不需要当时的链路和来源。
+     *
+     * @param maxTurns 最多取几轮；&lt;= 0 或没传会话 id 时返回空列表
+     */
+    public List<ChatTurn> recentTurns(Long userId, Long conversationId, int maxTurns) {
+        if (conversationId == null || maxTurns <= 0) {
+            return List.of();
+        }
+        requireOwnedConversation(userId, conversationId);
+
+        // 一问一答两行，倒序取最新的再翻回正序；LIMIT 取 2 倍，落单的提问由 pair 丢弃
+        List<Message> rows = messageMapper.selectList(
+                new LambdaQueryWrapper<Message>()
+                        .eq(Message::getUserId, userId)
+                        .eq(Message::getConversationId, conversationId)
+                        .orderByDesc(Message::getId)
+                        .last("LIMIT " + (maxTurns * 2)));
+        Collections.reverse(rows);
+
+        return pair(rows).stream()
+                .map(vo -> new ChatTurn(vo.getQuestion(), vo.getAnswer()))
+                .limit(maxTurns)
+                .toList();
     }
 
     // ==================== 私有方法 ====================

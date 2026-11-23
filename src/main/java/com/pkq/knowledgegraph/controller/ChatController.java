@@ -4,6 +4,7 @@ import com.pkq.knowledgegraph.model.dto.ChatRequest;
 import com.pkq.knowledgegraph.model.dto.RenameConversationRequest;
 import com.pkq.knowledgegraph.model.vo.ChatHistoryVO;
 import com.pkq.knowledgegraph.model.vo.ChatResponse;
+import com.pkq.knowledgegraph.model.vo.ChatTurn;
 import com.pkq.knowledgegraph.model.vo.ConversationVO;
 import com.pkq.knowledgegraph.model.vo.Result;
 import com.pkq.knowledgegraph.security.UserPrincipal;
@@ -49,7 +50,13 @@ public class ChatController {
 
         long startedAt = System.currentTimeMillis();
 
-        ChatResponse response = graphRagService.answer(userId, request.getQuestion());
+        // 多轮对话：把同一会话最近几轮问答带给模型。
+        // 追问（"那它的缺点呢"）本身没有实体，不带上文就检索不到、只能拒答。
+        List<ChatTurn> history = request.getConversationId() == null
+                ? List.of()
+                : chatHistoryService.recentTurns(userId, request.getConversationId(), GraphRagService.HISTORY_TURNS);
+
+        ChatResponse response = graphRagService.answer(userId, request.getQuestion(), history);
 
         // 存历史是「顺手记一笔」，失败了也不能让用户拿不到答案
         Long conversationId = request.getConversationId();
