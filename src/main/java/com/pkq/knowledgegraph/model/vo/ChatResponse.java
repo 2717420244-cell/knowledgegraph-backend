@@ -34,4 +34,10 @@ public class ChatResponse {
      */
     @JsonProperty("hasEvidence")
     private boolean hasEvidence = true;
+
+    /**
+     * 本次问答落在哪个会话。
+     * 新会话由后端创建后通过这里回传，前端据此把「新对话」标记为已有会话。
+     */
+    private Long conversationId;
 }

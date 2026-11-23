@@ -38,7 +38,12 @@ public class GraphPath {
                 sb.append(edge.getSource());
             }
             nodes.add(edge.getTarget());
-            sb.append(" -[").append(edge.getRelation()).append("]-> ").append(edge.getTarget());
+            // F-08 修复：朝向以 edge.forward 为准。无向匹配出来的路径里，边可能是反向走到的，
+            // 一律写成 "->" 会拼出图谱中并不存在的关系（如 Harness -[DEPENDS_ON]-> 大语言模型）。
+            sb.append(edge.isForward() ? " -[" : " <-[")
+                    .append(edge.getRelation())
+                    .append(edge.isForward() ? "]-> " : "]- ")
+                    .append(edge.getTarget());
         }
         path.setNodes(nodes);
         path.setText(sb.toString());

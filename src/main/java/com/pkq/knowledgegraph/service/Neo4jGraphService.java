@@ -171,6 +171,23 @@ public class Neo4jGraphService {
     }
 
     /**
+     * 只同步一篇笔记的标题到图谱里的 Document 节点（用于「改标题」）。
+     *
+     * <p>标题不参与抽取，改标题不影响任何实体与关系，所以既不该清图、也不该触发重解析；
+     * 但 Document.title 是来源展示用的，不同步就会「正文改了、引用里还是旧标题」。
+     */
+    public void updateNoteTitle(Long noteId, Long ownerId, String title) {
+        neo4jClient.query("""
+                        MATCH (d:Document {id: $noteId, ownerId: $ownerId})
+                        SET d.title = $title
+                        """)
+                .bind(noteId).to("noteId")
+                .bind(ownerId).to("ownerId")
+                .bind(title == null ? "" : title).to("title")
+                .run();
+    }
+
+    /**
      * 清掉一篇笔记在图谱里的痕迹，但**不动 MySQL**。
      *
      * 两个场景共用：

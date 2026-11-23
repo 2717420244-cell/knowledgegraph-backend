@@ -18,6 +18,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Objects;
 
 @Slf4j
 @Service
@@ -52,6 +53,20 @@ public class NoteServiceImpl implements NoteService {
     public NoteVO update(Long noteId, UpdateNoteRequest request, Long userId) {
         Note note = getOwnNote(noteId, userId);   // 先确认是自己的笔记
 
+        // 解析中编辑会与「抽取 → 清旧图 → 写新图」竞争，可能产出半新半旧的图，先挡住。
+        // 与 delete 一样保留 5 分钟新鲜度判断：卡死的 parsing 不能永久锁住编辑。
+        if ("parsing".equals(note.getStatus()) && note.getUpdatedAt() != null
+                && note.getUpdatedAt().isAfter(LocalDateTime.now().minusMinutes(5))) {
+            throw new BusinessException(409, "笔记正在解析中，等解析结束后再编辑");
+        }
+
+        // 前端整表单提交（title、content 每次都带上），必须逐字段比较真实差异：
+        // 否则「点一次保存就清一次图」，改个标点都会把整篇笔记的图谱打掉。
+        boolean contentChanged = request.getContent() != null
+                && !Objects.equals(request.getContent(), note.getContent());
+        boolean titleChanged = request.getTitle() != null
+                && !Objects.equals(request.getTitle(), note.getTitle());
+
         if (request.getTitle() != null) {
             note.setTitle(request.getTitle());
         }
@@ -59,8 +74,23 @@ public class NoteServiceImpl implements NoteService {
             note.setContent(request.getContent());
         }
 
+        // F-09 修复：正文改了，旧图谱就是「过期但看起来有效」的数据，问答会拿它当依据。
+        // 状态退回 draft，让「未解析」这个既有语义把「需要重新解析」传达给用户。
+        if ("parsed".equals(note.getStatus())) {
+            if (contentChanged) {
+                // 先清图再写库（同 delete 的顺序）：Neo4j 不在 MySQL 事务内，
+                // 清图失败则 MySQL 未动、可重试；MySQL 失败则图已清、重解析即可恢复，无不可逆损失。
+                neo4jGraphService.clearNoteGraph(noteId, userId);
+                note.setStatus("draft");
+                log.info("正文变更，笔记图谱已失效, id={}", noteId);
+            } else if (titleChanged) {
+                // 只改标题：关系仍然有效，只同步图谱里的 Document 标题，不触发重解析、不花 LLM。
+                neo4jGraphService.updateNoteTitle(noteId, userId, note.getTitle());
+            }
+        }
+
         noteMapper.updateById(note);
-        log.info("笔记更新成功, id={}", noteId);
+        log.info("笔记更新成功, id={}, contentChanged={}, titleChanged={}", noteId, contentChanged, titleChanged);
         return NoteVO.from(note);
     }
 

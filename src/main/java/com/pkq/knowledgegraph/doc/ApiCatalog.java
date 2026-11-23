@@ -71,6 +71,14 @@ public final class ApiCatalog {
                     List.of("limit=10"), null),
             new Endpoint("DELETE", "/api/chat/history", "问答", "清空当前用户的问答历史", true,
                     List.of(), null),
+            new Endpoint("GET", "/api/chat/conversations", "问答", "会话列表（最近活跃倒序，含消息数）", true,
+                    List.of(), null),
+            new Endpoint("GET", "/api/chat/conversations/{id}", "问答", "某个会话里的全部问答", true,
+                    List.of("id"), null),
+            new Endpoint("PATCH", "/api/chat/conversations/{id}", "问答", "重命名会话", true,
+                    List.of("id"), "title"),
+            new Endpoint("DELETE", "/api/chat/conversations/{id}", "问答", "删除会话及其消息", true,
+                    List.of("id"), null),
 
             // 设置
             new Endpoint("GET", "/api/prompt/extraction", "设置", "当前生效的抽取 Prompt + 内置默认值", true,

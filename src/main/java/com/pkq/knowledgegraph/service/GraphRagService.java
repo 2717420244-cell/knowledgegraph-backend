@@ -134,11 +134,18 @@ public class GraphRagService {
 
         for (String name : entities) {
             try {
+                // F-07 修复：实体名不再作为模式匹配条件，改到 WHERE 里做大小写无关比较。
+                // 原写法 {name: $name} 是大小写敏感的等值匹配，LLM 抽出的 'harness'
+                // 匹配不到图谱里的 'Harness'，导致有据可查却返回"图谱无此概念"。
+                // 代价：toLower() 使 name 索引失效退化为扫描，本项目实体量级（百级）无感知；
+                // 若数据量上到十万级，应改为写入时存 nameKey + 建索引（见缺陷记录 F-07 方案 B）。
                 neo4jClient.query("""
-                                MATCH path = (start {name: $name, ownerId: $ownerId})-[*1..2]-(other)
-                                WHERE %s
+                                MATCH path = (start {ownerId: $ownerId})-[*1..2]-(other)
+                                WHERE toLower(trim(start.name)) = toLower(trim($name))
+                                  AND %s
                                   AND all(x IN nodes(path) WHERE x.ownerId = $ownerId)
-                                RETURN [r IN relationships(path) |
+                                RETURN [n IN nodes(path) | coalesce(n.name, n.title, '')] AS nodes,
+                                       [r IN relationships(path) |
                                         type(r) + '|' +
                                         coalesce(startNode(r).name, startNode(r).title, '') + '|' +
                                         coalesce(endNode(r).name, endNode(r).title, '')] AS rels
@@ -149,7 +156,7 @@ public class GraphRagService {
                         .bind(limit).to("limit")
                         .fetch()
                         .all()
-                        .forEach(row -> addChain(chains, seen, row.get("rels")));
+                        .forEach(row -> addChain(chains, seen, row.get("nodes"), row.get("rels")));
             } catch (Exception e) {
                 log.warn("实体 [{}] 子图提取失败: {}", name, e.getMessage());
             }
@@ -157,28 +164,61 @@ public class GraphRagService {
         return chains.size() > MAX_CHAINS ? new ArrayList<>(chains.subList(0, MAX_CHAINS)) : chains;
     }
 
-    /** 解析一行 Cypher 结果（形如 ["TYPE|A|B", "TYPE|B|C"]），拼成链路并去重 */
-    private void addChain(List<GraphPath> chains, Set<String> seen, Object rels) {
-        if (!(rels instanceof Collection<?> rows) || rows.isEmpty()) {
+    /**
+     * 解析一行 Cypher 结果（nodes=[A,B,C]、rels=["TYPE|A|B","TYPE|C|B"]），拼成链路并去重。
+     *
+     * <p>F-08 修复：无向匹配 {@code -[*1..2]-} 得到的路径，边是按「存储方向」返回的，
+     * 而路径是按「遍历方向」排列的，两者可能相反。早期实现直接把边数组按顺序串成
+     * {@code A -[R]-> B -[R2]-> C}，两跳路径里九成以上会拼出图谱中并不存在的边
+     * （例：Agent 有两条出边，却被拼成 {@code Harness -[DEPENDS_ON]-> 大语言模型}）。
+     *
+     * <p>现在以 {@code nodes} 为路径骨架，逐跳判断边是正向还是反向；任何一跳对不上，
+     * 整条链路直接丢弃——链路中间有一个洞，拼出来的就是谎言。
+     */
+    private void addChain(List<GraphPath> chains, Set<String> seen, Object nodesRaw, Object relsRaw) {
+        if (!(nodesRaw instanceof Collection<?> nodeRows) || !(relsRaw instanceof Collection<?> relRows)
+                || relRows.isEmpty()) {
             return;
         }
-        List<RelationPath> edges = new ArrayList<>();
-        for (Object item : rows) {
+        List<String> nodes = new ArrayList<>(nodeRows.size());
+        for (Object node : nodeRows) {
+            nodes.add(String.valueOf(node).trim());
+        }
+        // 边数必须正好比节点数少一，否则这条路径的结构已经不完整
+        if (nodes.size() != relRows.size() + 1) {
+            return;
+        }
+
+        List<RelationPath> edges = new ArrayList<>(relRows.size());
+        int hop = 0;
+        for (Object item : relRows) {
             String[] parts = String.valueOf(item).split("\\|", -1);
             if (parts.length != 3) {
-                continue;
+                return;
             }
             String relation = parts[0].trim();
-            String source = parts[1].trim();
-            String target = parts[2].trim();
-            if (source.isEmpty() || target.isEmpty() || source.equals(target)) {
-                continue;
+            String storedFrom = parts[1].trim();
+            String storedTo = parts[2].trim();
+            String from = nodes.get(hop);
+            String to = nodes.get(hop + 1);
+            if (from.isEmpty() || to.isEmpty() || from.equals(to)) {
+                return;
             }
             // CONTAINS 是「笔记包含实体」的记录边，属于来源信息，不是知识关系
             if ("CONTAINS".equals(relation)) {
                 return;
             }
-            edges.add(new RelationPath(source, relation, target));
+            boolean forward;
+            if (storedFrom.equals(from) && storedTo.equals(to)) {
+                forward = true;
+            } else if (storedFrom.equals(to) && storedTo.equals(from)) {
+                forward = false;
+            } else {
+                // 这一跳在图谱里并不存在，整条链路不可信
+                return;
+            }
+            edges.add(new RelationPath(from, relation, to, forward));
+            hop++;
         }
         if (edges.isEmpty()) {
             return;
@@ -194,7 +234,11 @@ public class GraphRagService {
         Map<String, RelationPath> unique = new LinkedHashMap<>();
         for (GraphPath chain : chains) {
             for (RelationPath edge : chain.getEdges()) {
-                unique.putIfAbsent(edge.getSource() + "|" + edge.getRelation() + "|" + edge.getTarget(), edge);
+                // F-08：同一条边可能被正、反两个方向各遍历一次，落表前统一翻回存储方向再去重
+                RelationPath stored = edge.isForward()
+                        ? edge
+                        : new RelationPath(edge.getTarget(), edge.getRelation(), edge.getSource(), true);
+                unique.putIfAbsent(stored.toText(), stored);
             }
         }
         return new ArrayList<>(unique.values());
