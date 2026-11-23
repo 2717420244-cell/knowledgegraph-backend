@@ -38,7 +38,7 @@ public class NoteServiceImpl implements NoteService {
         note.setTitle(request.getTitle());
         note.setContent(request.getContent());
         note.setSourceUrl(request.getSourceUrl());
-        note.setFileType("markdown");
+        note.setFileType(request.getFileType() == null ? "markdown" : request.getFileType());
         note.setStatus("draft");
 
         noteMapper.insert(note);

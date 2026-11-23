@@ -67,10 +67,7 @@ public class ApiDocController {
             }
 
             if (ep.body() != null) {
-                operation.put("requestBody", Map.of(
-                        "required", true,
-                        "content", Map.of(MediaType.APPLICATION_JSON_VALUE, Map.of(
-                                "schema", Map.of("type", "object", "description", ep.body())))));
+                operation.put("requestBody", requestBody(ep));
             }
 
             Map<String, Object> responses = new LinkedHashMap<>();
@@ -164,6 +161,33 @@ public class ApiDocController {
 
     private static String sanitize(String path) {
         return path.replaceAll("[^a-zA-Z0-9]", "_");
+    }
+
+    /**
+     * 构造 requestBody。
+     *
+     * 文件上传（body 以 multipart/form-data 开头）不能用 application/json，
+     * 否则导入 Apifox / Swagger Editor 后会给一个 JSON 编辑器，文件字段填不进去。
+     * 这里统一按「一个名为 file 的二进制字段」描述，与 NoteController 的
+     * @RequestParam("file") MultipartFile 对齐。
+     */
+    private static Map<String, Object> requestBody(ApiCatalog.Endpoint ep) {
+        String body = ep.body();
+        if (body.startsWith("multipart/form-data")) {
+            return Map.of(
+                    "required", true,
+                    "content", Map.of("multipart/form-data", Map.of(
+                            "schema", Map.of(
+                                    "type", "object",
+                                    "properties", Map.of(
+                                            "file", Map.of("type", "string", "format", "binary",
+                                                    "description", body))),
+                            "encoding", Map.of("file", Map.of("contentType", "text/markdown, text/plain")))));
+        }
+        return Map.of(
+                "required", true,
+                "content", Map.of(MediaType.APPLICATION_JSON_VALUE, Map.of(
+                        "schema", Map.of("type", "object", "description", body))));
     }
 
     private static String escape(String text) {

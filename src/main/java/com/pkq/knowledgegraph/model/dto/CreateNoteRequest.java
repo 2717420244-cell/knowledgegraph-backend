@@ -1,6 +1,7 @@
 package com.pkq.knowledgegraph.model.dto;
 
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 import lombok.Data;
 
@@ -15,4 +16,11 @@ public class CreateNoteRequest {
     private String content;
 
     private String sourceUrl;     // 可选，原文链接
+
+    /**
+     * 可选：文件来源类型。手写新建不传（默认 markdown），文件导入时按扩展名传 markdown / text。
+     * 只有这两种取值，其它值一律 400。
+     */
+    @Pattern(regexp = "markdown|text", message = "文件类型只能是 markdown 或 text")
+    private String fileType;
 }

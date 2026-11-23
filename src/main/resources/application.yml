@@ -2,10 +2,16 @@ spring:
   application:
     name: knowledge-graph
   profiles:
-    active: dev   #??application-dev.yml
+    active: dev   # 开发环境配置见 application-dev.yml
   threads:
     virtual:
-      enabled: true  #java 21 虚拟线程
+      enabled: true  # java 21 虚拟线程
+  servlet:
+    multipart:
+      # 文件导入（#22）只支持 .md/.txt，单文件 1MB 足够；
+      # 默认是 1MB/10MB，这里写死，避免以后调大默认值悄悄放宽了接口约束
+      max-file-size: 1MB
+      max-request-size: 2MB
 
 server:
-  port: 8080  #????
+  port: 8080  # 后端端口

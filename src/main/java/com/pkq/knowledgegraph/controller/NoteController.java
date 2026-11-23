@@ -5,12 +5,14 @@ import com.pkq.knowledgegraph.model.dto.UpdateNoteRequest;
 import com.pkq.knowledgegraph.model.vo.NoteVO;
 import com.pkq.knowledgegraph.model.vo.Result;
 import com.pkq.knowledgegraph.security.UserPrincipal;
+import com.pkq.knowledgegraph.service.NoteImportService;
 import com.pkq.knowledgegraph.service.NoteService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.multipart.MultipartFile;
 
 import java.util.List;
 
@@ -20,6 +22,7 @@ import java.util.List;
 public class NoteController {
 
     private final NoteService noteService;
+    private final NoteImportService noteImportService;
 
     // ==================== 创建 ====================
 
@@ -28,6 +31,20 @@ public class NoteController {
         Long userId = getCurrentUserId();
         NoteVO vo = noteService.create(request, userId);
         return Result.ok(vo);
+    }
+
+    // ==================== 文件导入 ====================
+
+    /**
+     * 上传 .md / .txt 导入为笔记（只建笔记，解析由前端再调 POST /api/notes/{id}/parse）。
+     *
+     * 只收单文件：多文件由前端逐个调用，一篇失败不影响其它篇，
+     * 也不用在这里处理「部分成功」的响应结构。
+     */
+    @PostMapping("/import")
+    public Result<NoteVO> importFile(@RequestParam("file") MultipartFile file) {
+        Long userId = getCurrentUserId();
+        return Result.ok(noteImportService.importFile(file, userId));
     }
 
     // ==================== 更新 ====================

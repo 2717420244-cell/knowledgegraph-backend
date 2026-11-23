@@ -10,6 +10,7 @@ import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.multipart.MaxUploadSizeExceededException;
 
 import java.util.stream.Collectors;
 
@@ -46,6 +47,15 @@ public class GlobalExceptionHandler {
     @ResponseStatus(HttpStatus.UNAUTHORIZED)
     public Result<Void> handleUserNotFound(UsernameNotFoundException e) {
         return Result.error(401, e.getMessage());
+    }
+
+    // 上传文件超过 multipart 限制：Spring 在进 Controller 之前就抛出，
+    // 不单独处理会落到下面兜底分支变成 500「服务器内部错误」，用户根本看不懂
+    @ExceptionHandler(MaxUploadSizeExceededException.class)
+    @ResponseStatus(HttpStatus.BAD_REQUEST)
+    public Result<Void> handleMaxUploadSize(MaxUploadSizeExceededException e) {
+        log.warn("上传文件超过大小限制: {}", e.getMessage());
+        return Result.error(400, "文件超过 1MB，请拆分或精简后再导入");
     }
 
     // 兜底：处理所有未预料的异常

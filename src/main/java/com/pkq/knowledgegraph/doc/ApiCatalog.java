@@ -41,6 +41,8 @@ public final class ApiCatalog {
                     List.of("page=1", "size=10", "keyword"), null),
             new Endpoint("POST", "/api/notes", "笔记", "新建笔记（status=draft，需再触发解析）", true, List.of(),
                     "title, content"),
+            new Endpoint("POST", "/api/notes/import", "笔记", "上传 .md / .txt 文件导入为笔记（≤1MB，建好后需再调解析）", true,
+                    List.of(), "multipart/form-data: file"),
             new Endpoint("GET", "/api/notes/{id}", "笔记", "查询单篇笔记详情", true,
                     List.of("id"), null),
             new Endpoint("PUT", "/api/notes/{id}", "笔记", "更新笔记内容", true,
