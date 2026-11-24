@@ -187,6 +187,255 @@ public class Neo4jGraphService {
                 .run();
     }
 
+    // ==================== 写入：人工纠错 ====================
+
+    /**
+     * 可供纠错选择的关系类型。
+     *
+     * <p>与抽取用的是同一份白名单，前端下拉直接取这里 ——
+     * 前后端各存一份的话，后端加了新类型、前端下拉还是旧的，用户就会出现
+     * 「填了个系统不认的类型」的困惑。
+     */
+    public List<String> allowedRelations() {
+        return ALLOWED_RELATIONS.stream().sorted().toList();
+    }
+
+    /**
+     * 改一条关系的类型。
+     *
+     * <p>为什么不是 {@code SET r:TYPE}：Cypher 的关系类型不能参数绑定，
+     * 只能拼字符串；而且「先删后建」在中间失败时会直接丢边。
+     * 所以先 MERGE 新边、再 DELETE 旧边 —— 即使并发重复提交，结果也只是
+     * 幂等地收敛到新类型。
+     */
+    public void updateEdge(String source, String relation, String target,
+                           String newRelation, Long ownerId) {
+        String oldType = requireRelation(relation);
+        String newType = requireRelation(newRelation);
+        if (oldType.equals(newType)) {
+            return;   // 前端下拉没改就提交，不算错误
+        }
+        if (countEdge(source, oldType, target, ownerId) == 0) {
+            throw new BusinessException(404, "关系不存在");
+        }
+
+        neo4jClient.query("""
+                        MATCH (a {name: $source, ownerId: $ownerId})-[r:%s]->(b {name: $target, ownerId: $ownerId})
+                        MERGE (a)-[r2:%s]->(b)
+                        DELETE r
+                        """.formatted(oldType, newType))
+                .bind(source).to("source")
+                .bind(target).to("target")
+                .bind(ownerId).to("ownerId")
+                .run();
+
+        log.info("关系类型已修改: {} -[{}]-> {} => {}, ownerId={}",
+                source, oldType, target, newType, ownerId);
+    }
+
+    /** 删除一条关系。三要素定位同 updateEdge。 */
+    public void deleteEdge(String source, String relation, String target, Long ownerId) {
+        String type = requireRelation(relation);
+        if (countEdge(source, type, target, ownerId) == 0) {
+            throw new BusinessException(404, "关系不存在");
+        }
+
+        neo4jClient.query("""
+                        MATCH (a {name: $source, ownerId: $ownerId})-[r:%s]->(b {name: $target, ownerId: $ownerId})
+                        DELETE r
+                        """.formatted(type))
+                .bind(source).to("source")
+                .bind(target).to("target")
+                .bind(ownerId).to("ownerId")
+                .run();
+
+        log.info("关系已删除: {} -[{}]-> {}, ownerId={}", source, type, target, ownerId);
+    }
+
+    /**
+     * 删除一个实体节点（连同它的所有关系与「出自笔记」边）。
+     *
+     * <p>DETACH DELETE 会把边一起带走：若只删节点，Neo4j 会报
+     * 「still has relationships」；而先删边再删点，两次操作之间会有一段时间
+     * 图谱里出现「边指向不存在的节点」。
+     */
+    public void deleteNode(String name, Long ownerId) {
+        if (countEntity(name, ownerId) == 0) {
+            throw new BusinessException(404, "节点不存在");
+        }
+
+        neo4jClient.query("""
+                        MATCH (n {name: $name, ownerId: $ownerId})
+                        WHERE %s
+                        DETACH DELETE n
+                        """.formatted(visibleEntity("n")))
+                .bind(name).to("name")
+                .bind(ownerId).to("ownerId")
+                .run();
+
+        log.info("实体已删除: name={}, ownerId={}", name, ownerId);
+    }
+
+    /**
+     * 把重复实体 from 合并到 to。
+     *
+     * <p>为什么在 Java 里循环而不是一句 Cypher：
+     * 合并要「按方向逐条重连 + 去重」，Cypher 做不到通用重连；
+     * 官方解法是 {@code apoc.refactor.mergeNodes}，需要装 APOC 插件 ——
+     * 为这一个功能往容器里加插件不值得（部署复杂度换来的只是几十行 Java）。
+     *
+     * <p>逐条 MERGE 到目标上，天然去重：目标已有「同向同类型」的边时，
+     * MERGE 命中已有边，不会长出重复边。
+     *
+     * @return 重连的关系条数（不含 CONTAINS）
+     */
+    public int mergeNodes(String from, String to, Long ownerId) {
+        if (from.equals(to)) {
+            throw new BusinessException(400, "不能把实体合并到它自己");
+        }
+        if (countEntity(from, ownerId) == 0) {
+            throw new BusinessException(404, "被合并的实体不存在");
+        }
+        if (countEntity(to, ownerId) == 0) {
+            throw new BusinessException(404, "目标实体不存在");
+        }
+
+        // 1. 出边 from -> neighbor（邻居已经是 to 的跳过：合并后会变成自环）
+        Collection<Map<String, Object>> outgoing = neo4jClient.query("""
+                        MATCH (a {name: $from, ownerId: $ownerId})-[r]->(b)
+                        WHERE b.ownerId = $ownerId AND b.name <> $to
+                        RETURN type(r) AS relation, b.name AS other
+                        """)
+                .bind(from).to("from")
+                .bind(to).to("to")
+                .bind(ownerId).to("ownerId")
+                .fetch()
+                .all();
+
+        // 2. 入边 neighbor -> from
+        Collection<Map<String, Object>> incoming = neo4jClient.query("""
+                        MATCH (b)-[r]->(a {name: $from, ownerId: $ownerId})
+                        WHERE b.ownerId = $ownerId AND b.name <> $to
+                        RETURN type(r) AS relation, b.name AS other
+                        """)
+                .bind(from).to("from")
+                .bind(to).to("to")
+                .bind(ownerId).to("ownerId")
+                .fetch()
+                .all();
+
+        int moved = 0;
+        for (Map<String, Object> row : outgoing) {
+            String relation = String.valueOf(row.get("relation"));
+            if (!ALLOWED_RELATIONS.contains(relation)) {
+                log.warn("合并时跳过白名单外的关系类型: {}", relation);
+                continue;
+            }
+            // (to)-[类型]->(neighbor)
+            linkMerged(relation, to, String.valueOf(row.get("other")), ownerId);
+            moved++;
+        }
+        for (Map<String, Object> row : incoming) {
+            String relation = String.valueOf(row.get("relation"));
+            if (!ALLOWED_RELATIONS.contains(relation)) {
+                log.warn("合并时跳过白名单外的关系类型: {}", relation);
+                continue;
+            }
+            // (neighbor)-[类型]->(to)
+            linkMerged(relation, String.valueOf(row.get("other")), to, ownerId);
+            moved++;
+        }
+
+        // 3. 「出自笔记」也改挂到目标上，否则 to 会少掉这篇笔记的溯源
+        neo4jClient.query("""
+                        MATCH (d:Document)-[:CONTAINS]->(a {name: $from, ownerId: $ownerId})
+                        MATCH (b {name: $to, ownerId: $ownerId})
+                        MERGE (d)-[:CONTAINS]->(b)
+                        """)
+                .bind(from).to("from")
+                .bind(to).to("to")
+                .bind(ownerId).to("ownerId")
+                .run();
+
+        // 4. 目标没有描述时继承被合并者的描述（有就别覆盖，用户认的是目标那条）
+        neo4jClient.query("""
+                        MATCH (a {name: $from, ownerId: $ownerId}), (b {name: $to, ownerId: $ownerId})
+                        WHERE coalesce(b.description, '') = '' AND coalesce(a.description, '') <> ''
+                        SET b.description = a.description
+                        """)
+                .bind(from).to("from")
+                .bind(to).to("to")
+                .bind(ownerId).to("ownerId")
+                .run();
+
+        // 5. 最后删掉被合并的节点（它的边已重连完）
+        neo4jClient.query("""
+                        MATCH (a {name: $from, ownerId: $ownerId})
+                        DETACH DELETE a
+                        """)
+                .bind(from).to("from")
+                .bind(ownerId).to("ownerId")
+                .run();
+
+        log.info("实体已合并: {} -> {}, 重连关系={}, ownerId={}", from, to, moved, ownerId);
+        return moved;
+    }
+
+    /**
+     * 建一条重连后的关系：方向由调用方按「起点 / 终点」传好，
+     * 这里统一写成 (from)-[类型]->(to)，不在方法内部再猜方向。
+     */
+    private void linkMerged(String relation, String from, String to, Long ownerId) {
+        neo4jClient.query("""
+                        MATCH (a {name: $from, ownerId: $ownerId}), (b {name: $to, ownerId: $ownerId})
+                        MERGE (a)-[r:%s]->(b)
+                        """.formatted(relation))
+                .bind(from).to("from")
+                .bind(to).to("to")
+                .bind(ownerId).to("ownerId")
+                .run();
+    }
+
+    /**
+     * 关系类型强校验：拼进 Cypher 之前必须过白名单。
+     * 与抽取侧的 {@link #safeRelation} 不同 —— 那里是"不认识就退回 RELATED_TO"，
+     * 这里是用户明确提交的纠错请求，静默改写会让人以为改成功了。
+     */
+    private String requireRelation(String relation) {
+        if (relation == null || !ALLOWED_RELATIONS.contains(relation)) {
+            throw new BusinessException(400, "不支持的关系类型：" + relation);
+        }
+        return relation;
+    }
+
+    private long countEntity(String name, Long ownerId) {
+        return neo4jClient.query("""
+                        MATCH (n {name: $name, ownerId: $ownerId})
+                        WHERE %s
+                        RETURN count(n) AS c
+                        """.formatted(visibleEntity("n")))
+                .bind(name).to("name")
+                .bind(ownerId).to("ownerId")
+                .fetch()
+                .one()
+                .map(r -> ((Number) r.get("c")).longValue())
+                .orElse(0L);
+    }
+
+    private long countEdge(String source, String relation, String target, Long ownerId) {
+        return neo4jClient.query("""
+                        MATCH (a {name: $source, ownerId: $ownerId})-[r:%s]->(b {name: $target, ownerId: $ownerId})
+                        RETURN count(r) AS c
+                        """.formatted(relation))
+                .bind(source).to("source")
+                .bind(target).to("target")
+                .bind(ownerId).to("ownerId")
+                .fetch()
+                .one()
+                .map(r -> ((Number) r.get("c")).longValue())
+                .orElse(0L);
+    }
+
     /**
      * 清掉一篇笔记在图谱里的痕迹，但**不动 MySQL**。
      *

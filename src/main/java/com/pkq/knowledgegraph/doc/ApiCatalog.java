@@ -65,6 +65,16 @@ public final class ApiCatalog {
                     List.of("q"), null),
             new Endpoint("GET", "/api/graph/stats", "图谱", "统计看板数据（节点/关系/孤立节点/标签分布）", true,
                     List.of(), null),
+            new Endpoint("GET", "/api/graph/relations", "图谱", "可选的关系类型（纠错时改类型用）", true,
+                    List.of(), null),
+            new Endpoint("PATCH", "/api/graph/edge", "图谱", "改一条关系的类型（三要素定位：起点 + 原类型 + 终点）", true,
+                    List.of(), "source, relation, target, newRelation"),
+            new Endpoint("DELETE", "/api/graph/edge", "图谱", "删除一条关系", true,
+                    List.of("source", "relation", "target"), null),
+            new Endpoint("DELETE", "/api/graph/node", "图谱", "删除一个实体节点及其所有关系", true,
+                    List.of("name"), null),
+            new Endpoint("POST", "/api/graph/node/merge", "图谱", "合并重复实体（关系重连并去重，返回重连条数）", true,
+                    List.of(), "from, to"),
 
             // 问答
             new Endpoint("POST", "/api/chat", "问答", "GraphRAG 问答：返回答案 + 关系链路 + 引用来源与原文片段", true,

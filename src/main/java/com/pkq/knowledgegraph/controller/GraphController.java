@@ -1,5 +1,7 @@
 package com.pkq.knowledgegraph.controller;
 
+import com.pkq.knowledgegraph.model.dto.MergeNodeRequest;
+import com.pkq.knowledgegraph.model.dto.UpdateEdgeRequest;
 import com.pkq.knowledgegraph.model.vo.GraphNodeDetailVO;
 import com.pkq.knowledgegraph.model.vo.GraphNodeVO;
 import com.pkq.knowledgegraph.model.vo.GraphStatsVO;
@@ -8,6 +10,7 @@ import com.pkq.knowledgegraph.model.vo.Result;
 import com.pkq.knowledgegraph.security.UserPrincipal;
 import com.pkq.knowledgegraph.service.Neo4jGraphService;
 import lombok.RequiredArgsConstructor;
+import jakarta.validation.Valid;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.*;
@@ -15,11 +18,11 @@ import org.springframework.web.bind.annotation.*;
 import java.util.List;
 
 /**
- * 图谱查询接口。
+ * 图谱查询与纠错接口。
  *
- * <p>五个接口都从 SecurityContext 取当前用户，所有 Cypher 只查这个用户名下的节点。
- * <b>不接收任何 userId 参数</b>：图谱查询是 GET，如果前端能传 userId，
- * 就等于开放了「按 id 读别人的知识图谱」的越权入口。
+ * <p>所有接口都从 SecurityContext 取当前用户，所有 Cypher 只操作这个用户名下的节点；
+ * 写接口（改类型 / 删边 / 删节点 / 合并）同样不带 userId 参数 ——
+ * 图谱查询是 GET，如果前端能传 userId，就等于开放了「按 id 读别人的知识图谱」的越权入口。
  */
 @RestController
 @RequestMapping("/api/graph")
@@ -73,6 +76,62 @@ public class GraphController {
     @GetMapping("/stats")
     public Result<GraphStatsVO> stats() {
         return Result.ok(neo4jGraphService.getStats(getCurrentUserId()));
+    }
+
+    // ==================== 人工纠错（图谱维护） ====================
+
+    /**
+     * 可选的关系类型。前端「改类型」下拉用它，避免前后端各存一份白名单。
+     * GET /api/graph/relations
+     */
+    @GetMapping("/relations")
+    public Result<List<String>> relations() {
+        return Result.ok(neo4jGraphService.allowedRelations());
+    }
+
+    /**
+     * 改一条关系的类型。
+     * PATCH /api/graph/edge
+     */
+    @PatchMapping("/edge")
+    public Result<Void> updateEdge(@Valid @RequestBody UpdateEdgeRequest request) {
+        neo4jGraphService.updateEdge(request.getSource(), request.getRelation(),
+                request.getTarget(), request.getNewRelation(), getCurrentUserId());
+        return Result.ok();
+    }
+
+    /**
+     * 删一条关系。
+     * DELETE /api/graph/edge?source=Agent&relation=DEPENDS_ON&target=Harness
+     */
+    @DeleteMapping("/edge")
+    public Result<Void> deleteEdge(@RequestParam String source,
+                                   @RequestParam String relation,
+                                   @RequestParam String target) {
+        neo4jGraphService.deleteEdge(source, relation, target, getCurrentUserId());
+        return Result.ok();
+    }
+
+    /**
+     * 删一个实体节点（连同它的关系与「出自笔记」边）。
+     * DELETE /api/graph/node?name=RAG
+     */
+    @DeleteMapping("/node")
+    public Result<Void> deleteNode(@RequestParam String name) {
+        neo4jGraphService.deleteNode(name, getCurrentUserId());
+        return Result.ok();
+    }
+
+    /**
+     * 合并重复实体：from 合并到 to，关系重连并去重。
+     * POST /api/graph/node/merge
+     *
+     * @return 重连的关系条数
+     */
+    @PostMapping("/node/merge")
+    public Result<Integer> mergeNodes(@Valid @RequestBody MergeNodeRequest request) {
+        int moved = neo4jGraphService.mergeNodes(request.getFrom(), request.getTo(), getCurrentUserId());
+        return Result.ok(moved);
     }
 
     private Long getCurrentUserId() {
