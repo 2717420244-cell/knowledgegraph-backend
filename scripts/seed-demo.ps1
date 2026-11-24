@@ -1,9 +1,11 @@
-﻿<#
+<#
 .SYNOPSIS
     预置演示账号与示例数据（P0-6）。
 
 .DESCRIPTION
-    幂等脚本：确保演示账号 demo/demo123 存在，导入 demo-notes.json 中的 12 篇示例笔记，
+    幂等脚本：确保演示账号 demo/demo123 存在，导入 demo-notes.json 中的 48 篇示例笔记
+    （6 个主题：检索增强 / 大模型基础 / Agent 与工具 / 微调与对齐 / 知识图谱 / 工程部署，
+    每个主题 8 篇，主题之间埋了跨主题引用，用来演示多跳链路），
     并逐篇调用解析接口生成知识图谱。重复执行不会产生重复笔记（按标题判断）；
     已解析的笔记默认跳过解析，若想按最新正文重新生成，加 -Reset 清空后再跑。
 
@@ -279,6 +281,15 @@ $stats = Invoke-Api -Method GET -Path '/api/graph/stats' -Token $token
 if ($stats.Ok) {
     $d = $stats.Data.data
     Write-Step "图谱规模：$($d.nodeCount) 个实体 / $($d.relationCount) 条关系 / 孤立实体 $($d.isolatedNodeCount)"
+
+    $labels = @($d.labelStats | ForEach-Object { "$($_.label)=$($_.count)" })
+    if ($labels.Count -gt 0) { Write-Step ("实体标签：" + ($labels -join ', ')) }
+
+    $rels = @($d.relationStats | ForEach-Object { "$($_.relation)=$($_.count)" })
+    if ($rels.Count -gt 0) { Write-Step ("关系类型：" + ($rels -join ', ')) }
+
+    $tops = @($d.topNodes | Select-Object -First 5 | ForEach-Object { "$($_.name)($($_.label), 度数 $($_.degree))" })
+    if ($tops.Count -gt 0) { Write-Step ("枢纽实体 TOP5：" + ($tops -join ' / ')) }
 } else {
     Write-Step "获取图谱统计失败（HTTP $($stats.Status)）"
 }
@@ -305,9 +316,15 @@ if ($SkipParse) {
 }
 
 $parsedTotal = @($after | Where-Object { $_.status -eq 'parsed' }).Count
-if ($stats.Ok -and [int]$stats.Data.data.nodeCount -ge 30) {
-    Write-Step "完成：$parsedTotal 篇笔记已解析，图谱节点数达到验收线（≥30）"
+$nodeCount = 0
+$relationCount = 0
+if ($stats.Ok) {
+    $nodeCount = [int]$stats.Data.data.nodeCount
+    $relationCount = [int]$stats.Data.data.relationCount
+}
+if ($nodeCount -ge 150 -and $relationCount -ge 250) {
+    Write-Step "完成：$parsedTotal 篇笔记已解析，图谱达到验收线（实体 ≥150 且关系 ≥250）"
 } else {
-    Write-Step "完成：$parsedTotal 篇笔记已解析，但图谱节点数未达到 30，请检查解析结果"
+    Write-Step "完成：$parsedTotal 篇笔记已解析，但图谱未达到验收线（实体 $nodeCount/150，关系 $relationCount/250），请检查解析结果"
     exit 1
 }
