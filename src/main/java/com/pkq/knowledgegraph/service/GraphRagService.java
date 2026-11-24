@@ -27,14 +27,23 @@ public class GraphRagService {
     private final ObjectMapper objectMapper;
     private final NoteMapper noteMapper;
 
-    /** 最多取多少条关系链路进 Prompt */
-    private static final int MAX_CHAINS = 30;
-    /** 每个实体最多收集多少条链路 */
+    /** 进 Prompt 的链路条数：8 条足够覆盖问题，30 条只会稀释注意力 */
+    private static final int MAX_PROMPT_CHAINS = 8;
+    /** 回给前端列表的链路条数（按分数排序后的前 N 条） */
+    private static final int MAX_RESPONSE_CHAINS = 15;
+    /** 两跳检索时每个实体最多收集多少条链路 */
     private static final int CHAINS_PER_ENTITY = 20;
+    /** 三跳检索时每个实体最多收集多少条（路径更长，条数要收窄） */
+    private static final int DEPTH3_CHAINS_PER_ENTITY = 15;
+    /** 两跳链路少于此值时补跑一轮三跳：跨主题问题常常需要三个中间概念才连得上 */
+    private static final int MIN_CHAINS_BEFORE_DEPTH3 = 12;
 
     /** 只从实体节点出发找链路（Document 是记录来源用的，不是知识概念） */
     private static final String ENTITY_LABEL_PREDICATE =
             "any(l IN labels(start) WHERE l IN ['Concept', 'Person', 'Event'])";
+    /** 同上，变量名换成 n，供「按问题文本回查实体」使用 */
+    private static final String ENTITY_LABEL_PREDICATE_N =
+            "any(l IN labels(n) WHERE l IN ['Concept', 'Person', 'Event'])";
     /** 每篇笔记最多取几段原文进 Prompt */
     private static final int MAX_SNIPPETS_PER_NOTE = 2;
     /** Prompt 里原文片段的总字数上限，防止撑爆上下文 */
@@ -86,11 +95,23 @@ public class GraphRagService {
         // 1. 从问题里定位入口实体。追问（"它的缺点呢"）本身没有实体，
         //    所以把上一轮问题一起交给抽取器，否则检索必然为空
         List<String> entities = extractEntitiesFromQuestion(entityQueryFor(question, turns));
+        if (entities.isEmpty()) {
+            // 抽取器偶尔会把「分块大小应该怎么选」这类问题判成"没有知识点实体"，
+            // 直接拒答的话，图谱里明明有「分块」却答不出来。兜底用问题原文回查图谱，
+            // 取最长匹配的前 3 个名字，避免「分」这种单字噪声。
+            entities = matchEntitiesInGraph(question, userId);
+            if (!entities.isEmpty()) {
+                log.info("实体抽取为空，按问题文本回查图谱命中: {}", entities);
+            }
+        }
         response.setHitEntities(entities);
         log.info("从问题识别出实体: {}, 上文轮数={}", entities, turns.size());
 
-        // 2. 图谱检索：收集完整链路（保留顺序），再拍平成边供前端列表展示
-        List<GraphPath> chains = collectChains(entities, CHAINS_PER_ENTITY, userId);
+        // 2. 图谱检索：先两跳，链路太少时补三跳；再按命中实体/关系强度/枢纽/跳数打分排序。
+        //    排序是必须的：Cypher 返回顺序取决于实体抽取顺序，枢纽实体会把真正相关的链路挤到后面
+        Map<String, Integer> degrees = loadDegrees(userId);
+        List<GraphPath> candidates = collectChains(entities, userId);
+        List<GraphPath> chains = PathScorer.rank(candidates, entities, degrees, MAX_RESPONSE_CHAINS);
         List<RelationPath> paths = flattenEdges(chains);
         response.setChains(chains);
         response.setPaths(paths);
@@ -173,29 +194,48 @@ public class GraphRagService {
      * 「RAG -[依赖]-> 向量检索 -[相关]-> Embedding」变成三条互不相干的边，
      * 模型无法判断哪个是中间环节。这里改为按整条链路返回、按链路文本去重。
      */
-    private List<GraphPath> collectChains(List<String> entities, int limit, Long userId) {
+    /**
+     * 从命中实体出发收集链路：先两跳；链路太少（&lt; {@link #MIN_CHAINS_BEFORE_DEPTH3}）再补一轮三跳。
+     *
+     * <p>为什么固定两跳不够：跨主题问题（"vLLM 为什么快"）要经过
+     * 量化 → 显存 → 并发 这样三个中间概念才连得上，两跳只能摸到"邻居的邻居"。
+     * 为什么又不常驻三跳：三跳路径数是两跳的一个数量级，全量返回会把真正相关的短链挤下去，
+     * 也让 Prompt 变长。所以用「链路太少才补」这个条件来控制代价。
+     */
+    private List<GraphPath> collectChains(List<String> entities, Long userId) {
         List<GraphPath> chains = new ArrayList<>();
         Set<String> seen = new HashSet<>();
+        collectChains(entities, 2, CHAINS_PER_ENTITY, userId, chains, seen);
+        if (chains.size() < MIN_CHAINS_BEFORE_DEPTH3) {
+            int twoHop = chains.size();
+            collectChains(entities, 3, DEPTH3_CHAINS_PER_ENTITY, userId, chains, seen);
+            log.info("两跳链路仅 {} 条，补跑三跳后共 {} 条", twoHop, chains.size());
+        }
+        return chains;
+    }
 
+    private void collectChains(List<String> entities, int hops, int limit, Long userId,
+                               List<GraphPath> chains, Set<String> seen) {
+        // F-07 修复：实体名不再作为模式匹配条件，改到 WHERE 里做大小写无关比较。
+        // 原写法 {name: $name} 是大小写敏感的等值匹配，LLM 抽出的 'harness'
+        // 匹配不到图谱里的 'Harness'，导致有据可查却返回"图谱无此概念"。
+        // 代价：toLower() 使 name 索引失效退化为扫描，本项目实体量级（百级）无感知；
+        // 若数据量上到十万级，应改为写入时存 nameKey + 建索引（见缺陷记录 F-07 方案 B）。
+        String cypher = """
+                MATCH path = (start {ownerId: $ownerId})-[*1..%d]-(other)
+                WHERE toLower(trim(start.name)) = toLower(trim($name))
+                  AND %s
+                  AND all(x IN nodes(path) WHERE x.ownerId = $ownerId)
+                RETURN [n IN nodes(path) | coalesce(n.name, n.title, '')] AS nodes,
+                       [r IN relationships(path) |
+                        type(r) + '|' +
+                        coalesce(startNode(r).name, startNode(r).title, '') + '|' +
+                        coalesce(endNode(r).name, endNode(r).title, '')] AS rels
+                LIMIT $limit
+                """.formatted(hops, ENTITY_LABEL_PREDICATE);
         for (String name : entities) {
             try {
-                // F-07 修复：实体名不再作为模式匹配条件，改到 WHERE 里做大小写无关比较。
-                // 原写法 {name: $name} 是大小写敏感的等值匹配，LLM 抽出的 'harness'
-                // 匹配不到图谱里的 'Harness'，导致有据可查却返回"图谱无此概念"。
-                // 代价：toLower() 使 name 索引失效退化为扫描，本项目实体量级（百级）无感知；
-                // 若数据量上到十万级，应改为写入时存 nameKey + 建索引（见缺陷记录 F-07 方案 B）。
-                neo4jClient.query("""
-                                MATCH path = (start {ownerId: $ownerId})-[*1..2]-(other)
-                                WHERE toLower(trim(start.name)) = toLower(trim($name))
-                                  AND %s
-                                  AND all(x IN nodes(path) WHERE x.ownerId = $ownerId)
-                                RETURN [n IN nodes(path) | coalesce(n.name, n.title, '')] AS nodes,
-                                       [r IN relationships(path) |
-                                        type(r) + '|' +
-                                        coalesce(startNode(r).name, startNode(r).title, '') + '|' +
-                                        coalesce(endNode(r).name, endNode(r).title, '')] AS rels
-                                LIMIT $limit
-                                """.formatted(ENTITY_LABEL_PREDICATE))
+                neo4jClient.query(cypher)
                         .bind(name).to("name")
                         .bind(userId).to("ownerId")
                         .bind(limit).to("limit")
@@ -203,10 +243,73 @@ public class GraphRagService {
                         .all()
                         .forEach(row -> addChain(chains, seen, row.get("nodes"), row.get("rels")));
             } catch (Exception e) {
-                log.warn("实体 [{}] 子图提取失败: {}", name, e.getMessage());
+                log.warn("实体 [{}] 子图提取失败（{} 跳）: {}", name, hops, e.getMessage());
             }
         }
-        return chains.size() > MAX_CHAINS ? new ArrayList<>(chains.subList(0, MAX_CHAINS)) : chains;
+    }
+
+    /**
+     * 一次查出所有实体度数，供链路打分用。
+     *
+     * <p>不逐条链路查度数：那是 O(链路数) 次数据库往返。这里一次返回全部节点（本项目百级），
+     * 在内存里当查表用；查失败也只影响「枢纽加成」这一项，不能让问答整体失败。
+     */
+    private Map<String, Integer> loadDegrees(Long userId) {
+        Map<String, Integer> degrees = new HashMap<>();
+        try {
+            neo4jClient.query("""
+                            MATCH (n {ownerId: $ownerId})
+                            WHERE %s
+                            RETURN toLower(trim(n.name)) AS key, COUNT { (n)--() } AS degree
+                            """.formatted(ENTITY_LABEL_PREDICATE_N))
+                    .bind(userId).to("ownerId")
+                    .fetch()
+                    .all()
+                    .forEach(row -> {
+                        Object key = row.get("key");
+                        Object degree = row.get("degree");
+                        if (key != null && degree instanceof Number number) {
+                            degrees.put(String.valueOf(key).trim(), number.intValue());
+                        }
+                    });
+        } catch (Exception e) {
+            log.warn("实体度数统计失败，链路打分忽略枢纽加成: {}", e.getMessage());
+        }
+        return degrees;
+    }
+
+    /**
+     * 实体抽取为空的兜底：拿问题原文回图谱里找「问题中包含了哪些实体名」。
+     *
+     * <p>只在抽取器返回空数组时触发。取最长的 3 个匹配，避免短词（"分""图"）抢在前面；
+     * 长度 &lt; 2 的名字直接排除。这条兜底处理不了"问题里没直说但语义相关"的情况，
+     * 那是抽取器的职责，所以它只兜底、不替代。
+     */
+    private List<String> matchEntitiesInGraph(String question, Long userId) {
+        if (question == null || question.isBlank()) {
+            return List.of();
+        }
+        try {
+            List<String> matched = new ArrayList<>();
+            neo4jClient.query("""
+                            MATCH (n {ownerId: $ownerId})
+                            WHERE %s
+                              AND size(trim(n.name)) >= 2
+                              AND toLower($question) CONTAINS toLower(trim(n.name))
+                            RETURN DISTINCT trim(n.name) AS name
+                            ORDER BY size(trim(n.name)) DESC
+                            LIMIT 3
+                            """.formatted(ENTITY_LABEL_PREDICATE_N))
+                    .bind(question).to("question")
+                    .bind(userId).to("ownerId")
+                    .fetch()
+                    .all()
+                    .forEach(row -> matched.add(String.valueOf(row.get("name"))));
+            return matched;
+        } catch (Exception e) {
+            log.warn("问题文本回查实体失败: {}", e.getMessage());
+            return List.of();
+        }
     }
 
     /**
@@ -382,7 +485,7 @@ public class GraphRagService {
         if (chains.isEmpty()) {
             sb.append("（未检索到相关链路）\n");
         } else {
-            chains.stream().limit(MAX_CHAINS).forEach(c -> sb.append(c.getText()).append('\n'));
+            chains.stream().limit(MAX_PROMPT_CHAINS).forEach(c -> sb.append(c.getText()).append('\n'));
         }
 
         sb.append("\n【相关笔记原文】\n");
