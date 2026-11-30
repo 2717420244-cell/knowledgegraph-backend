@@ -20,6 +20,7 @@ import com.pkq.knowledgegraph.model.vo.GraphEdgeVO;
 import com.pkq.knowledgegraph.model.vo.GraphNodeDetailVO;
 import com.pkq.knowledgegraph.model.vo.GraphNodeVO;
 import com.pkq.knowledgegraph.model.vo.GraphStatsVO;
+import com.pkq.knowledgegraph.model.vo.GraphTopology;
 import com.pkq.knowledgegraph.model.vo.GraphVO;
 import org.neo4j.driver.types.Node;
 import org.neo4j.driver.types.Relationship;
@@ -723,6 +724,69 @@ public class Neo4jGraphService {
                 .toList();
 
         return nodes.stream().map(this::toNodeVO).toList();
+    }
+
+    // ==================== 查询：拓扑（断层诊断）====================
+
+    /**
+     * 取当前用户的裸拓扑，供 {@code GraphGapService} 做结构分析。
+     *
+     * <p>分三次查询而不是一条大 Cypher：节点、边、每个概念被几篇笔记提到，
+     * 三者形状不同（一维、二维、一维），拼在一起会变成笛卡尔积
+     * （459 个概念的节点列表会乘上每条边）。分开取再在 Java 里合并，代价是三次往返，
+     * 换来的是一次请求内可控的内存占用。
+     *
+     * <p>口径与 {@link #getStats} 一致：只算实体、不算 Document 节点，也不算 CONTAINS 边。
+     */
+    public GraphTopology loadTopology(Long ownerId) {
+        List<String> nodes = new ArrayList<>();
+        neo4jClient.query("""
+                        MATCH (n)
+                        WHERE %s AND n.ownerId = $ownerId
+                        RETURN trim(n.name) AS name
+                        ORDER BY name
+                        """.formatted(visibleEntity("n")))
+                .bind(ownerId).to("ownerId")
+                .fetch()
+                .all()
+                .forEach(row -> {
+                    Object name = row.get("name");
+                    if (name != null && !String.valueOf(name).isBlank()) {
+                        nodes.add(String.valueOf(name).trim());
+                    }
+                });
+
+        List<GraphTopology.Edge> edges = new ArrayList<>();
+        neo4jClient.query("""
+                        MATCH (a)-[r]->(b)
+                        WHERE type(r) <> 'CONTAINS'
+                          AND a.ownerId = $ownerId AND b.ownerId = $ownerId
+                          AND %s AND %s
+                        RETURN trim(a.name) AS source,
+                               type(r) AS relationship,
+                               trim(b.name) AS target
+                        """.formatted(visibleEntity("a"), visibleEntity("b")))
+                .bind(ownerId).to("ownerId")
+                .fetch()
+                .all()
+                .forEach(row -> edges.add(new GraphTopology.Edge(
+                        String.valueOf(row.get("source")),
+                        String.valueOf(row.get("relationship")),
+                        String.valueOf(row.get("target")))));
+
+        Map<String, Integer> docCounts = new HashMap<>();
+        neo4jClient.query("""
+                        MATCH (d:Document {ownerId: $ownerId})-[:CONTAINS]->(n)
+                        WHERE %s
+                        RETURN trim(n.name) AS name, count(DISTINCT d) AS docs
+                        """.formatted(visibleEntity("n")))
+                .bind(ownerId).to("ownerId")
+                .fetch()
+                .all()
+                .forEach(row -> docCounts.merge(String.valueOf(row.get("name")),
+                        ((Number) row.get("docs")).intValue(), Integer::sum));
+
+        return new GraphTopology(nodes, edges, docCounts);
     }
 
     // ==================== 查询：统计（仪表盘）====================

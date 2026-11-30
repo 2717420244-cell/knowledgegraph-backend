@@ -5,9 +5,11 @@ import com.pkq.knowledgegraph.model.dto.UpdateEdgeRequest;
 import com.pkq.knowledgegraph.model.vo.GraphNodeDetailVO;
 import com.pkq.knowledgegraph.model.vo.GraphNodeVO;
 import com.pkq.knowledgegraph.model.vo.GraphStatsVO;
+import com.pkq.knowledgegraph.model.vo.GraphGapsVO;
 import com.pkq.knowledgegraph.model.vo.GraphVO;
 import com.pkq.knowledgegraph.model.vo.Result;
 import com.pkq.knowledgegraph.security.UserPrincipal;
+import com.pkq.knowledgegraph.service.GraphGapService;
 import com.pkq.knowledgegraph.service.Neo4jGraphService;
 import lombok.RequiredArgsConstructor;
 import jakarta.validation.Valid;
@@ -30,6 +32,7 @@ import java.util.List;
 public class GraphController {
 
     private final Neo4jGraphService neo4jGraphService;
+    private final GraphGapService graphGapService;
 
     /**
      * 全图概览。前端首屏加载用。
@@ -76,6 +79,18 @@ public class GraphController {
     @GetMapping("/stats")
     public Result<GraphStatsVO> stats() {
         return Result.ok(neo4jGraphService.getStats(getCurrentUserId()));
+    }
+
+    /**
+     * 知识缺口（断层诊断）。首页仪表盘「你还缺什么」卡片用。
+     *
+     * <p>四类缺口全部是图上的确定性计算（悬空、被提到却没连、割点、碎片），
+     * 不调用大模型 —— 这类问题的答案取决于「全集的结构」，而不是一次语义检索。
+     * GET /api/graph/gaps
+     */
+    @GetMapping("/gaps")
+    public Result<GraphGapsVO> gaps() {
+        return Result.ok(graphGapService.gaps(getCurrentUserId()));
     }
 
     // ==================== 人工纠错（图谱维护） ====================

@@ -65,6 +65,8 @@ public final class ApiCatalog {
                     List.of("q"), null),
             new Endpoint("GET", "/api/graph/stats", "图谱", "统计看板数据（节点/关系/孤立节点/标签分布）", true,
                     List.of(), null),
+            new Endpoint("GET", "/api/graph/gaps", "图谱", "知识缺口：悬空概念 / 被提到却没连 / 割点 / 知识碎片（纯结构计算）", true,
+                    List.of(), null),
             new Endpoint("GET", "/api/graph/relations", "图谱", "可选的关系类型（纠错时改类型用）", true,
                     List.of(), null),
             new Endpoint("PATCH", "/api/graph/edge", "图谱", "改一条关系的类型（三要素定位：起点 + 原类型 + 终点）", true,
