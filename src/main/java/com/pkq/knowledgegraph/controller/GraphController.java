@@ -93,6 +93,18 @@ public class GraphController {
         return Result.ok(graphGapService.gaps(getCurrentUserId()));
     }
 
+    /**
+     * 全量图导出（不截断）。
+     *
+     * <p>概览接口为了渲染性能把节点截到 300 个，导出要的是完整数据 ——
+     * 两个目的不同，所以是独立接口而不是给 overview 加参数。
+     * GET /api/graph/export
+     */
+    @GetMapping("/export")
+    public Result<GraphVO> export() {
+        return Result.ok(neo4jGraphService.loadFullGraph(getCurrentUserId()));
+    }
+
     // ==================== 人工纠错（图谱维护） ====================
 
     /**

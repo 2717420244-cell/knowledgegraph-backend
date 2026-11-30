@@ -67,6 +67,15 @@ public class Neo4jGraphService {
     private static final int MAX_GRAPH_NODES = 300;
 
     /**
+     * 全量导出的一次性上限。
+     *
+     * <p>导出和渲染是两件事：渲染卡在浏览器算力（300），导出卡在
+     * 「一次请求把整张图序列化进内存」的代价。5000 个节点约几 MB JSON，
+     * 再多就该考虑分批或流式，而不是让一个 GET 把服务拖住。
+     */
+    private static final int MAX_EXPORT_NODES = 5000;
+
+    /**
      * 把一次抽取的结果写进 Neo4j。
      * 用 MERGE 语义：已存在的节点更新属性，不存在则创建，自动去重。
      *
@@ -564,6 +573,47 @@ public class Neo4jGraphService {
         GraphVO graph = buildGraph(nodes, fetchRelationshipsBetween(nodes));
         graph.setTotalNodes((int) countEntities(ownerId));
         graph.setTruncated(graph.getTotalNodes() > graph.getNodes().size());
+        return graph;
+    }
+
+    // ==================== 查询：全量导出 ====================
+
+    /**
+     * 取全量图，供「导出」使用。
+     *
+     * <p>与 {@link #getOverview} 的唯一区别是<b>不传 LIMIT</b>：
+     * 概览的 300 上限是为力导向图渲染性能服务的，导出要的是完整数据 ——
+     * 两者目的不同，所以这里不复用概览接口，也不去放宽它的上限。
+     *
+     * <p>截断=false 是这里的语义承诺：调用方拿到的一定是全图。
+     * 超过 {@link #MAX_EXPORT_NODES} 时直接报错，而不是悄悄截断 ——
+     * 一个「导出成功但少了 200 个节点」的文件比报错更糟。
+     */
+    public GraphVO loadFullGraph(Long ownerId) {
+        List<Node> nodes = neo4jClient.query("""
+                        MATCH (n)
+                        WHERE %s AND n.ownerId = $ownerId
+                        WITH n, size([(n)--() | 1]) AS deg
+                        ORDER BY deg DESC
+                        RETURN n AS n
+                        """.formatted(visibleEntity("n")))
+                .bind(ownerId).to("ownerId")
+                .fetch()
+                .all()
+                .stream()
+                .map(row -> (Node) row.get("n"))
+                .toList();
+
+        if (nodes.size() > MAX_EXPORT_NODES) {
+            throw new BusinessException(413,
+                    "图太大（" + nodes.size() + " 个实体，上限 " + MAX_EXPORT_NODES + "），请先减少数据或分批导出");
+        }
+
+        GraphVO graph = buildGraph(nodes, fetchRelationshipsBetween(nodes));
+        graph.setTotalNodes(nodes.size());
+        graph.setTruncated(false);
+        log.info("全量图导出, ownerId={}, nodes={}, edges={}",
+                ownerId, graph.getNodes().size(), graph.getEdges().size());
         return graph;
     }
 

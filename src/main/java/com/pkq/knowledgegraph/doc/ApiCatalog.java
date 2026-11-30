@@ -69,6 +69,8 @@ public final class ApiCatalog {
                     List.of(), null),
             new Endpoint("GET", "/api/graph/relations", "图谱", "可选的关系类型（纠错时改类型用）", true,
                     List.of(), null),
+            new Endpoint("GET", "/api/graph/export", "图谱", "全量图导出（不截断；概览为渲染性能截断到 300，导出要完整数据）", true,
+                    List.of(), null),
             new Endpoint("PATCH", "/api/graph/edge", "图谱", "改一条关系的类型（三要素定位：起点 + 原类型 + 终点）", true,
                     List.of(), "source, relation, target, newRelation"),
             new Endpoint("DELETE", "/api/graph/edge", "图谱", "删除一条关系", true,
