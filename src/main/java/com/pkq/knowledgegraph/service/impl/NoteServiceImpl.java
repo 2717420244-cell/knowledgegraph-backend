@@ -125,9 +125,26 @@ public class NoteServiceImpl implements NoteService {
 
     // ==================== 列表（分页） ====================
 
+    /**
+     * 单页最多返回多少条。
+     *
+     * <p>分页的意义是让调用方一批批取，而不是一次把库搬空；
+     * 这个上限是接口契约的一部分，必须由服务端守住 ——
+     * 只靠前端传 10 不算约束，`size=100000` 一样能拉全库。
+     */
+    private static final int MAX_PAGE_SIZE = 100;
+
+    /** 没传或传了非法 size 时的默认页大小（与前端默认一致） */
+    private static final int DEFAULT_PAGE_SIZE = 10;
+
     @Override
     public List<NoteVO> listByUser(Long userId, int page, int size) {
-        IPage<Note> notePage = new Page<>(page, size);
+        // 夹取而不是报错：分页参数越界是调用方的疏忽，不值得让整个列表失败，
+        // 但如果静默忽略上限，就退化成"没有上限"，所以这里必须真的改小。
+        int safePage = Math.max(page, 1);
+        int safeSize = size < 1 ? DEFAULT_PAGE_SIZE : Math.min(size, MAX_PAGE_SIZE);
+
+        IPage<Note> notePage = new Page<>(safePage, safeSize);
         LambdaQueryWrapper<Note> wrapper = new LambdaQueryWrapper<Note>()
                 .eq(Note::getUserId, userId)
                 .orderByDesc(Note::getUpdatedAt);
