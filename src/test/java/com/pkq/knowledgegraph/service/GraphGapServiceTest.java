@@ -21,8 +21,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *   H - I                                                  （2 点的碎片）
  *   G                                                     （孤立点）
  * </pre>
- * 期望：孤立 3（G 度 0、H/I 度 1）、割点 2（C 与 D，各切 2 块）、碎片 1（H-I）、
- * 被提到却没连按笔记篇数排序。
+ * 期望：完全孤立 1（G 度 0）、单线概念 2（H/I 度 1）、割点 2（C 与 D，各切 2 块）、
+ * 碎片 1（H-I）、被提到却没连按笔记篇数排序。
  */
 class GraphGapServiceTest {
 
@@ -53,9 +53,10 @@ class GraphGapServiceTest {
     @Test
     void findsIsolatedAndDanglingNodes() {
         GraphGapsVO gaps = GraphGapService.analyze(sample(), 20);
-        assertEquals(3, gaps.getIsolatedTotal(), "G 度 0、H/I 度 1 都算悬空");
-        assertEquals("G", gaps.getIsolated().get(0).getName(), "度数最小的排最前");
-        assertTrue(gaps.getIsolated().stream().anyMatch(n -> n.getName().equals("H")));
+        assertEquals(1, gaps.getIsolatedTotal(), "只有度 0 的 G 算完全孤立");
+        assertEquals("G", gaps.getIsolated().get(0).getName());
+        assertEquals(2, gaps.getLeafCount(), "H/I 度 1，归入单线概念而不是孤立");
+        assertFalse(gaps.getIsolated().stream().anyMatch(n -> n.getName().equals("H")));
     }
 
     @Test
@@ -91,7 +92,8 @@ class GraphGapServiceTest {
     void truncatesDetailsButKeepsRealTotal() {
         GraphGapsVO gaps = GraphGapService.analyze(sample(), 1);
         assertEquals(1, gaps.getIsolated().size());
-        assertEquals(3, gaps.getIsolatedTotal(), "截断的是明细，不是总数");
+        assertEquals(1, gaps.getIsolatedTotal(), "截断的是明细，不是总数");
+        assertEquals(2, gaps.getLeafCount());
     }
 
     @Test
@@ -111,6 +113,7 @@ class GraphGapServiceTest {
                 Map.of());
         GraphGapsVO gaps = GraphGapService.analyze(broken, 20);
         assertEquals(2, gaps.getEdgeCount(), "边数按原始输入统计（含指向不存在节点的边）");
-        assertEquals(2, gaps.getIsolatedTotal(), "A、B 各只连一根线，按悬空计");
+        assertEquals(0, gaps.getIsolatedTotal(), "A、B 各连一根线，不算完全孤立");
+        assertEquals(2, gaps.getLeafCount(), "A、B 都归入单线概念");
     }
 }

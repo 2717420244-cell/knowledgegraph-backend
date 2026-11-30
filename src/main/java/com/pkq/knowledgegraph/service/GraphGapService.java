@@ -40,6 +40,9 @@ public class GraphGapService {
     /** 小于这个规模的连通块算「知识碎片」 */
     static final int SMALL_COMPONENT_SIZE = 5;
 
+    /** 割点里度数达到这个值的算「枢纽级」——树状图里割点很多，枢纽才值得看 */
+    static final int HUB_CUT_DEGREE = 5;
+
     private final Neo4jGraphService neo4jGraphService;
 
     public GraphGapsVO gaps(Long ownerId) {
@@ -103,19 +106,30 @@ public class GraphGapService {
         return result;
     }
 
-    /** 悬空概念：只连了 0 或 1 个邻居。 */
+    /**
+     * 完全孤立的概念：一条关系都没有。
+     *
+     * <p>早期版本把「度 ≤ 1」都算作悬空，实测在 48 篇演示数据上得到 257 个
+     * （253 个度 1 + 4 个度 0），面板头条读起来像图谱烂掉了——但
+     * 稀疏的树状图里 55% 的概念只连一条边是正常形态（Faiss、BM25 这类
+     * 具体工具本来就只在一处出现）。所以这里只报真正孤立（度 0），
+     * 度 1 的单线概念改用 {@code leafCount} 作中性信息。
+     */
     private static void fillIsolated(GraphGapsVO result, List<Set<Integer>> adjacency,
                                      String[] names, int maxItems) {
         List<GraphGapsVO.IsolatedNode> all = new ArrayList<>();
+        int leaves = 0;
         for (int i = 0; i < adjacency.size(); i++) {
             int degree = adjacency.get(i).size();
-            if (degree <= 1) {
+            if (degree == 0) {
                 all.add(new GraphGapsVO.IsolatedNode(names[i], degree));
+            } else if (degree == 1) {
+                leaves++;
             }
         }
-        all.sort(Comparator.comparingInt(GraphGapsVO.IsolatedNode::getDegree)
-                .thenComparing(GraphGapsVO.IsolatedNode::getName));
+        all.sort(Comparator.comparing(GraphGapsVO.IsolatedNode::getName));
         result.setIsolatedTotal(all.size());
+        result.setLeafCount(leaves);
         result.setIsolated(limit(all, maxItems));
     }
 
@@ -184,16 +198,23 @@ public class GraphGapService {
     private static void fillCutPoints(GraphGapsVO result, List<Set<Integer>> adjacency,
                                       String[] names, int maxItems) {
         List<GraphGapsVO.CutPoint> all = new ArrayList<>();
+        int hubs = 0;
         for (int v : articulationPoints(adjacency)) {
             int pieces = piecesAfterRemoval(adjacency, v);
             if (pieces >= 2) {
-                all.add(new GraphGapsVO.CutPoint(names[v], adjacency.get(v).size(), pieces));
+                int degree = adjacency.get(v).size();
+                if (degree >= HUB_CUT_DEGREE) {
+                    hubs++;
+                }
+                all.add(new GraphGapsVO.CutPoint(names[v], degree, pieces));
             }
         }
+        // parts 降序 → 度降序 → 名字；分组反了会让「断成 3 块的」排到 2 块的后面
         all.sort(Comparator.comparingInt(GraphGapsVO.CutPoint::getParts).reversed()
-                .thenComparingInt(GraphGapsVO.CutPoint::getDegree).reversed()
+                .thenComparing(Comparator.comparingInt(GraphGapsVO.CutPoint::getDegree).reversed())
                 .thenComparing(GraphGapsVO.CutPoint::getName));
         result.setCutPointTotal(all.size());
+        result.setCutPointHubTotal(hubs);
         result.setCutPoints(limit(all, maxItems));
     }
 
