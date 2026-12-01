@@ -83,6 +83,9 @@ public final class ApiCatalog {
             // 问答
             new Endpoint("POST", "/api/chat", "问答", "GraphRAG 问答：返回答案 + 关系链路 + 引用来源与原文片段", true,
                     List.of(), "question"),
+            new Endpoint("POST", "/api/chat/stream", "问答",
+                    "GraphRAG 问答（SSE 流式）：先推依据（链路/来源/命中实体），再逐片段推答案，最后推会话 id 与耗时", true,
+                    List.of(), "question"),
             new Endpoint("GET", "/api/chat/history", "问答", "最近的问答历史（一问一答，含依据快照与耗时）", true,
                     List.of("limit=10"), null),
             new Endpoint("DELETE", "/api/chat/history", "问答", "清空当前用户的问答历史", true,

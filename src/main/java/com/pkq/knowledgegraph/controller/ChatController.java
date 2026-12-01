@@ -1,5 +1,7 @@
 package com.pkq.knowledgegraph.controller;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.pkq.knowledgegraph.exception.BusinessException;
 import com.pkq.knowledgegraph.model.dto.ChatRequest;
 import com.pkq.knowledgegraph.model.dto.RenameConversationRequest;
 import com.pkq.knowledgegraph.model.vo.ChatHistoryVO;
@@ -8,17 +10,25 @@ import com.pkq.knowledgegraph.model.vo.ChatTurn;
 import com.pkq.knowledgegraph.model.vo.ConversationVO;
 import com.pkq.knowledgegraph.model.vo.Result;
 import com.pkq.knowledgegraph.security.UserPrincipal;
+import com.pkq.knowledgegraph.service.AnswerStreamSink;
 import com.pkq.knowledgegraph.service.ChatHistoryService;
 import com.pkq.knowledgegraph.service.GraphRagService;
 import com.pkq.knowledgegraph.service.RateLimitService;
+import jakarta.annotation.Resource;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.MediaType;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.RejectedExecutionException;
 
 @Slf4j
 @RestController
@@ -29,6 +39,14 @@ public class ChatController {
     private final GraphRagService graphRagService;
     private final ChatHistoryService chatHistoryService;
     private final RateLimitService rateLimitService;
+    private final ObjectMapper objectMapper;
+
+    /** 问答的流式输出专用线程池；按名字注入，避免和 Spring Boot 的 applicationTaskExecutor 撞类型 */
+    @Resource(name = "chatStreamExecutor")
+    private ThreadPoolTaskExecutor chatStreamExecutor;
+
+    /** 单次流的存活时间：模型慢时要留够，客户端断开由 onError 回收 */
+    private static final long STREAM_TIMEOUT_MS = 180_000L;
 
     /**
      * 知识图谱问答。
@@ -68,6 +86,117 @@ public class ChatController {
         }
         response.setConversationId(conversationId);
         return Result.ok(response);
+    }
+
+    /**
+     * 知识图谱问答（流式）。
+     * POST /api/chat/stream  Body 与 /api/chat 完全一致，响应是 text/event-stream。
+     *
+     * <pre>
+     * event: meta   {"paths":[…],"chains":[…],"sources":[…],"hitEntities":[…],"hasEvidence":true,"usedHistory":false}
+     * event: delta  {"t":"Harness"}                    ← 逐片段推送，可能含换行
+     * event: done   {"conversationId":12,"elapsedMs":3012}
+     * event: error  {"msg":"…"}
+     * </pre>
+     *
+     * <p>限流、会话归属、读历史三件事都留在**同步段**：它们在进入流之前抛出
+     * {@link BusinessException}，由全局异常处理器返回标准的 {@code {code,msg}} JSON。
+     * 一旦开始推流，响应体就不能再改，错误只能夹在事件里 —— 前端处理起来要难得多。</p>
+     */
+    @PostMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter chatStream(@Valid @RequestBody ChatRequest request) {
+        Long userId = getCurrentUserId();
+
+        rateLimitService.check("chat", userId, RateLimitService.CHAT_PER_MINUTE);
+        if (request.getConversationId() != null) {
+            chatHistoryService.assertOwned(userId, request.getConversationId());
+        }
+        // 历史在同步段读出来：SecurityContext 是 ThreadLocal，跨到工作线程就没了，
+        // 所以 userId 和 history 都必须在这里取好，按值传进去
+        List<ChatTurn> history = request.getConversationId() == null
+                ? List.of()
+                : chatHistoryService.recentTurns(userId, request.getConversationId(), GraphRagService.HISTORY_TURNS);
+
+        SseEmitter emitter = new SseEmitter(STREAM_TIMEOUT_MS);
+        emitter.onTimeout(emitter::complete);
+        emitter.onError(e -> emitter.complete());
+
+        try {
+            chatStreamExecutor.execute(() -> runStream(userId, request, history, emitter));
+        } catch (RejectedExecutionException e) {
+            // 线程池满：明确回 429，而不是让请求悬着直到超时
+            throw new BusinessException(429, "当前问答请求过多，请稍后再试");
+        }
+        return emitter;
+    }
+
+    /** 流式问答的工作线程体：把 Service 的事件翻译成 SSE 事件 */
+    private void runStream(Long userId, ChatRequest request, List<ChatTurn> history, SseEmitter emitter) {
+        AnswerStreamSink sink = new AnswerStreamSink() {
+            @Override
+            public void meta(ChatResponse response) {
+                Map<String, Object> payload = new LinkedHashMap<>();
+                payload.put("paths", response.getPaths());
+                payload.put("chains", response.getChains());
+                payload.put("sources", response.getSources());
+                payload.put("hitEntities", response.getHitEntities());
+                payload.put("hasEvidence", response.isHasEvidence());
+                payload.put("usedHistory", response.isUsedHistory());
+                push(emitter, "meta", payload);
+            }
+
+            @Override
+            public void delta(String token) {
+                push(emitter, "delta", Map.of("t", token));
+            }
+
+            @Override
+            public void done(ChatResponse response, long elapsedMs) {
+                Long conversationId = request.getConversationId();
+                // 落库放在 done：只有生成完整结束的答案才值得存，
+                // 中途断开的半截答案存进去，下次续聊会被当成事实带进 Prompt
+                try {
+                    conversationId = chatHistoryService.record(userId, conversationId,
+                            request.getQuestion(), response, elapsedMs);
+                } catch (RuntimeException e) {
+                    log.warn("问答历史保存失败, userId={}, err={}", userId, e.getMessage());
+                }
+                Map<String, Object> payload = new LinkedHashMap<>();
+                payload.put("conversationId", conversationId);
+                payload.put("elapsedMs", elapsedMs);
+                push(emitter, "done", payload);
+                emitter.complete();
+            }
+
+            @Override
+            public void error(Throwable error) {
+                push(emitter, "error", Map.of("msg", "生成失败：" + safeMessage(error)));
+                emitter.complete();
+            }
+        };
+
+        try {
+            graphRagService.answerStream(userId, request.getQuestion(), history, sink);
+        } catch (RuntimeException e) {
+            log.warn("流式问答失败, userId={}, err={}", userId, e.getMessage());
+            sink.error(e);
+        }
+    }
+
+    private void push(SseEmitter emitter, String event, Object payload) {
+        try {
+            emitter.send(SseEmitter.event()
+                    .name(event)
+                    .data(objectMapper.writeValueAsString(payload), MediaType.TEXT_PLAIN));
+        } catch (Exception e) {
+            // 客户端关页面/取消请求会在这里抛 IOException：流已经没人接了，记 debug 即可
+            log.debug("SSE 推送失败，客户端可能已断开: {}", e.getMessage());
+        }
+    }
+
+    private String safeMessage(Throwable error) {
+        String msg = error.getMessage();
+        return msg == null || msg.isBlank() ? error.getClass().getSimpleName() : msg;
     }
 
     /**

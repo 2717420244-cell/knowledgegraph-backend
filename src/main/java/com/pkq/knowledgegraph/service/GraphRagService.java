@@ -2,7 +2,11 @@ package com.pkq.knowledgegraph.service;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.langchain4j.data.message.AiMessage;
+import dev.langchain4j.model.StreamingResponseHandler;
 import dev.langchain4j.model.chat.ChatLanguageModel;
+import dev.langchain4j.model.chat.StreamingChatLanguageModel;
+import dev.langchain4j.model.output.Response;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.neo4j.core.Neo4jClient;
@@ -23,6 +27,7 @@ import java.util.*;
 public class GraphRagService {
 
     private final ChatLanguageModel chatLanguageModel;
+    private final StreamingChatLanguageModel streamingChatLanguageModel;
     private final Neo4jClient neo4jClient;
     private final ObjectMapper objectMapper;
     private final NoteMapper noteMapper;
@@ -75,6 +80,16 @@ public class GraphRagService {
             """;
 
     /**
+     * 检索阶段的产物。
+     *
+     * @param response 已经填好链路、来源、命中实体与 hasEvidence 的响应（此时还没有答案）
+     * @param prompt   已经拼好的生成用 Prompt；needsLlm=false 时为空
+     * @param needsLlm false 表示「图谱无依据且无上文」，正确答案是固定拒答话术，不该调模型
+     */
+    public record PreparedAnswer(ChatResponse response, String prompt, boolean needsLlm) {
+    }
+
+    /**
      * GraphRAG 主流程（单轮）：问题 → 抽实体 → 图谱检索 → 查来源 → 组装上下文 → LLM 生成
      */
     public ChatResponse answer(Long userId, String question) {
@@ -88,6 +103,26 @@ public class GraphRagService {
      * @param history 同一会话最近几轮问答，按时间正序；为空表示单轮问答
      */
     public ChatResponse answer(Long userId, String question, List<ChatTurn> history) {
+        PreparedAnswer prepared = prepare(userId, question, history);
+        ChatResponse response = prepared.response();
+        if (!prepared.needsLlm()) {
+            return response;
+        }
+        response.setAnswer(chatLanguageModel.generate(prepared.prompt()));
+        log.info("问答完成: 链路={}, 关系={}, 来源={}, 上文={}, 图谱依据={}",
+                response.getChains().size(), response.getPaths().size(), response.getSources().size(),
+                response.isUsedHistory() ? 1 : 0, response.isHasEvidence());
+        return response;
+    }
+
+    /**
+     * 检索阶段：问题 → 抽实体（含兜底回查）→ 图谱检索 → 打分 → 查来源 → 定位片段 → 拼 Prompt。
+     *
+     * <p>从 {@link #answer} 里拆出来的唯一目的是流式：检索只要几百毫秒，生成要几秒，
+     * 拆开之后就能「检索完先把依据推给用户，再一个字一个字地推答案」。
+     * 非流式路径依旧走 {@link #answer}，两段拼回去的行为与拆分前完全一致。</p>
+     */
+    public PreparedAnswer prepare(Long userId, String question, List<ChatTurn> history) {
         List<ChatTurn> turns = history == null ? List.of() : history;
         ChatResponse response = new ChatResponse();
         response.setUsedHistory(!turns.isEmpty());
@@ -137,22 +172,75 @@ public class GraphRagService {
             if (turns.isEmpty()) {
                 response.setAnswer(REFUSAL_ANSWER);
                 log.info("图谱无命中且无上文，直接拒答: question={}", question);
-                return response;
+                return new PreparedAnswer(response, null, false);
             }
             // 5.2 有上文：追问本就可能检索不到新实体（"那它的缺点呢"），
             //     继续生成，但 Prompt 里限定只能依据对话历史作答，并说明「依据来自上文」
             log.info("图谱无命中，但有 {} 轮上文，改为依据上文作答: question={}", turns.size(), question);
         }
 
-        // 6. 组装上下文并生成答案
+        // 6. 组装上下文（生成放到调用方：非流式一次性 generate，流式交给 StreamingChatLanguageModel）
         String prompt = buildPrompt(question, chains, response.getSources(), turns, hasGraphEvidence);
-        String answer = chatLanguageModel.generate(prompt);
-        response.setAnswer(answer);
-
-        log.info("问答完成: 实体={}, 链路={}, 关系={}, 来源={}, 上文={}, 图谱依据={}",
+        log.info("检索完成: 实体={}, 链路={}, 关系={}, 来源={}, 上文={}, 图谱依据={}",
                 entities.size(), chains.size(), paths.size(), response.getSources().size(),
                 turns.size(), hasGraphEvidence);
-        return response;
+        return new PreparedAnswer(response, prompt, true);
+    }
+
+    /**
+     * 流式问答：检索 → 推 meta → 逐 token 推 delta → 推 done。
+     *
+     * <p>两条特殊路径，都是为了不骗人：</p>
+     * <ul>
+     *   <li>图谱无依据且无上文：不调模型，直接把拒答话术当一个 delta 推完。
+     *       既保持了「它会说没有」这个核心行为，又省掉三秒钟的白等。</li>
+     *   <li>图谱无依据但有上文：照常生成，但 Prompt 已限定「只能依据对话历史作答」，
+     *       且 hasEvidence 仍为 false，前端不会显示溯源区。</li>
+     * </ul>
+     *
+     * <p>方法本身在调用线程里同步跑完检索段，模型的回调在 LangChain4j 的线程里执行，
+     * 因此 {@code done}/{@code error} 可能晚于本方法返回 —— 调用方不能在本方法后面直接关流。</p>
+     */
+    public void answerStream(Long userId, String question, List<ChatTurn> history, AnswerStreamSink sink) {
+        long startedAt = System.currentTimeMillis();
+        List<ChatTurn> turns = history == null ? List.of() : history;
+
+        PreparedAnswer prepared = prepare(userId, question, turns);
+        ChatResponse response = prepared.response();
+
+        // 依据先于文字到达：前端可以立刻把「命中实体 / 关系链路 / 引用来源」渲染出来
+        sink.meta(response);
+
+        if (!prepared.needsLlm()) {
+            sink.delta(response.getAnswer());
+            sink.done(response, System.currentTimeMillis() - startedAt);
+            return;
+        }
+
+        StringBuilder answer = new StringBuilder();
+        streamingChatLanguageModel.generate(prepared.prompt(), new StreamingResponseHandler<AiMessage>() {
+            @Override
+            public void onNext(String token) {
+                answer.append(token);
+                sink.delta(token);
+            }
+
+            @Override
+            public void onComplete(Response<AiMessage> ignored) {
+                response.setAnswer(answer.toString());
+                long elapsed = System.currentTimeMillis() - startedAt;
+                log.info("问答流式完成: 链路={}, 关系={}, 来源={}, 答案长度={}, 耗时={}ms",
+                        response.getChains().size(), response.getPaths().size(),
+                        response.getSources().size(), answer.length(), elapsed);
+                sink.done(response, elapsed);
+            }
+
+            @Override
+            public void onError(Throwable error) {
+                log.warn("流式生成失败: {}", error.getMessage());
+                sink.error(error);
+            }
+        });
     }
 
     /**
