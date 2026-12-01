@@ -839,6 +839,39 @@ public class Neo4jGraphService {
         return new GraphTopology(nodes, edges, docCounts);
     }
 
+    /**
+     * 概念名 → 它出自哪几篇笔记（Document.id）。
+     *
+     * <p>只给复习出题做「出处核验」用：一对概念如果能出现在同一篇笔记里，
+     * 这条边就有据可查；如果两篇都不沾，那多半是抽取时把不相干的两段连起来了。
+     * 这条检查是整套出题机制里最便宜、也最有效的一道错题防线。
+     */
+    public Map<String, Set<Long>> loadConceptDocs(Long ownerId) {
+        Map<String, Set<Long>> result = new HashMap<>();
+        neo4jClient.query("""
+                        MATCH (d:Document {ownerId: $ownerId})-[:CONTAINS]->(n)
+                        WHERE %s
+                        RETURN trim(n.name) AS name, d.id AS docId
+                        """.formatted(visibleEntity("n")))
+                .bind(ownerId).to("ownerId")
+                .fetch()
+                .all()
+                .forEach(row -> {
+                    Object name = row.get("name");
+                    Object docId = row.get("docId");
+                    if (name == null || docId == null) {
+                        return;
+                    }
+                    try {
+                        long id = Long.parseLong(String.valueOf(docId).trim());
+                        result.computeIfAbsent(String.valueOf(name).trim(), k -> new HashSet<>()).add(id);
+                    } catch (NumberFormatException ignored) {
+                        // Document 上没有数字 id 的历史数据，跳过
+                    }
+                });
+        return result;
+    }
+
     // ==================== 查询：统计（仪表盘）====================
 
     public GraphStatsVO getStats(Long ownerId) {

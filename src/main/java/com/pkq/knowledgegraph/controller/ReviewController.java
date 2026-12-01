@@ -1,0 +1,65 @@
+package com.pkq.knowledgegraph.controller;
+
+import com.pkq.knowledgegraph.model.dto.ReviewAnswerRequest;
+import com.pkq.knowledgegraph.model.vo.Result;
+import com.pkq.knowledgegraph.model.vo.ReviewAnswerVO;
+import com.pkq.knowledgegraph.model.vo.ReviewMasteryVO;
+import com.pkq.knowledgegraph.model.vo.ReviewSessionVO;
+import com.pkq.knowledgegraph.security.UserPrincipal;
+import com.pkq.knowledgegraph.service.ReviewService;
+import jakarta.validation.Valid;
+import lombok.RequiredArgsConstructor;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+
+/**
+ * 复习（掌握度测量）：出题、判分、掌握度地图。
+ *
+ * <p>题目不带答案、判分不调模型——这是这套功能能被当作「证据」的前提。
+ */
+@RestController
+@RequestMapping("/api/review")
+@RequiredArgsConstructor
+public class ReviewController {
+
+    private final ReviewService reviewService;
+
+    /**
+     * 出一轮题（默认 20 道）。返回里不含答案。
+     * GET /api/review/session?size=20
+     */
+    @GetMapping("/session")
+    public Result<ReviewSessionVO> session(@RequestParam(defaultValue = "20") int size) {
+        return Result.ok(reviewService.session(getCurrentUserId(), size));
+    }
+
+    /**
+     * 提交一道题的答案，返回对错、正确答案、解释与出处笔记。
+     * POST /api/review/answer
+     */
+    @PostMapping("/answer")
+    public Result<ReviewAnswerVO> answer(@Valid @RequestBody ReviewAnswerRequest request) {
+        return Result.ok(reviewService.answer(getCurrentUserId(), request));
+    }
+
+    /**
+     * 掌握度地图：薄弱 / 待巩固 / 掌握 / 待测的分布。
+     * GET /api/review/mastery
+     */
+    @GetMapping("/mastery")
+    public Result<ReviewMasteryVO> mastery() {
+        return Result.ok(reviewService.mastery(getCurrentUserId()));
+    }
+
+    private Long getCurrentUserId() {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        UserPrincipal principal = (UserPrincipal) auth.getPrincipal();
+        return principal.getUserId();
+    }
+}

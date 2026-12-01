@@ -107,6 +107,17 @@ public final class ApiCatalog {
             new Endpoint("DELETE", "/api/prompt/extraction", "设置", "恢复内置默认抽取 Prompt", true,
                     List.of(), null),
 
+            // 复习（掌握度测量）
+            new Endpoint("GET", "/api/review/session", "复习",
+                    "出一轮复习题（关系类型 / 方向 / 多跳），题面与选项来自图谱结构，答案不下发（只发加密凭据）", true,
+                    List.of("size=20"), null),
+            new Endpoint("POST", "/api/review/answer", "复习",
+                    "提交一道题的答案：返回对错、正确答案、解释与出处笔记 id（三要素由题目凭据解密，正误由服务端重算）", true,
+                    List.of(), "token, chosen"),
+            new Endpoint("GET", "/api/review/mastery", "复习",
+                    "掌握度地图：薄弱 / 待巩固 / 掌握 / 待测的概念分布与薄弱概念清单", true,
+                    List.of(), null),
+
             // 个人中心
             new Endpoint("GET", "/api/user/me", "个人中心", "当前登录用户的资料（不含密码）", true,
                     List.of(), null),

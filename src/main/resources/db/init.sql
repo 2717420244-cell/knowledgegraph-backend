@@ -67,3 +67,25 @@ CREATE TABLE IF NOT EXISTS extraction_prompt (
     updated_at  DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     UNIQUE KEY uk_user_id (user_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 复习作答表：掌握度测量的唯一数据来源
+-- 只记「谁在什么时候对哪条关系选了什么、对没过」，不存题面：
+-- 题库随图谱变化而现生成，历史成绩不会因为改出题规则而失真
+-- focus 是掌握度归属的概念（关系/方向题=主语，多跳题=中间节点），聚合只按它分组，
+-- 否则同一道题会同时抬高两端概念的分数
+CREATE TABLE IF NOT EXISTS review_record (
+    id            BIGINT PRIMARY KEY AUTO_INCREMENT,
+    user_id       BIGINT       NOT NULL COMMENT '属于哪个用户',
+    question_key  VARCHAR(512) NOT NULL COMMENT '题目指纹 type|subject|relation|object|mid，用于近期去重',
+    question_type VARCHAR(16)  NOT NULL COMMENT 'RELATION / DIRECTION / MULTIHOP',
+    focus         VARCHAR(128) NOT NULL COMMENT '掌握度归属的概念',
+    subject       VARCHAR(128) NOT NULL,
+    relation      VARCHAR(32)  NOT NULL,
+    object        VARCHAR(128) NOT NULL,
+    mid           VARCHAR(128)          COMMENT '多跳题的中间节点',
+    chosen        VARCHAR(255) NOT NULL COMMENT '用户选中的选项 key',
+    correct       TINYINT      NOT NULL COMMENT '1 对 / 0 错',
+    created_at    DATETIME     DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_user_focus (user_id, focus),
+    INDEX idx_user_created (user_id, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

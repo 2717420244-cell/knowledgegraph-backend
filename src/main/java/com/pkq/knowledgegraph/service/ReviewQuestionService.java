@@ -1,0 +1,618 @@
+package com.pkq.knowledgegraph.service;
+
+import com.pkq.knowledgegraph.model.vo.GraphTopology;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Random;
+import java.util.Set;
+import java.util.TreeSet;
+
+/**
+ * 从图谱结构「出题」：纯函数，不碰数据库、不调用大模型。
+ *
+ * <p>核心主张：<b>题目和答案都来自图里那条边，不来自模型的生成</b>。
+ * 题面按结构套模板，选项由邻域关系提供，标准答案就是边的三元组本身，
+ * 判分是选项比对。这样「考出来的缺口」才有证据——答错能一路回溯到 Neo4j 的那条边，
+ * 再回溯到抽出它的笔记原文。如果换成「模型出题、模型判分」，
+ * 整条证据链就断在模型身上，别人一问「你怎么知道标准答案对」就答不上来。
+ *
+ * <p>三道闸门（详见 {@link #filterEdges} 与 {@link #verifyBySource}）：
+ * <ol>
+ *   <li><b>结构闸门</b>：名字互相包含、同一对节点多种关系类型、双向边、
+ *       自环——这些情况题目有歧义，一律不出。</li>
+ *   <li><b>出处核验</b>：一对概念必须能在<b>同一篇</b>笔记正文里同时被找到，
+ *       否则这条边很可能是抽取时把两段不相干的内容连起来的。</li>
+ *   <li><b>抽样均衡</b>：一个概念一轮最多 2 题、RELATED_TO 不超过三成。
+ *       不均衡的话，枢纽概念（Harness 度 30）会占满整轮，
+ *       考完也不知道你整体掌握得怎么样。</li>
+ * </ol>
+ */
+public final class ReviewQuestionService {
+
+    /** 一个概念一轮最多出几题 */
+    public static final int MAX_PER_CONCEPT = 2;
+
+    /** RELATED_TO（「相关」）占整轮的上限：它是抽不出类型时的兜底，出多了就是在考兜底 */
+    public static final double MAX_RELATED_TO_RATIO = 0.30;
+
+    public static final String RELATED_TO = "RELATED_TO";
+
+    /** 名字短于这个长度不参与（单字概念会被字面包含判据全杀掉，也会在正文里到处命中） */
+    public static final int MIN_NAME_LENGTH = 2;
+
+    /** 出处核验时，两个名字在正文里的最大间隔（归一化字符数） */
+    private static final int PROXIMITY_WINDOW = 200;
+
+    /** 每题最多 4 个选项 */
+    private static final int MAX_OPTIONS = 4;
+
+    /** 一条边最多核对几篇共享笔记 */
+    private static final int MAX_DOCS_PER_EDGE = 3;
+
+    private static final String KEY_SEP = "\u0001";
+
+    /** 对外可见的题目指纹分隔符：内部用 \u0001，对外用 | 便于在数据库与日志里读 */
+    private static final String KEY_JOIN = "|";
+
+    public enum QuestionType {
+        RELATION, DIRECTION, MULTIHOP
+    }
+
+    public enum Difficulty {
+        HARD, NORMAL, EASY
+    }
+
+    public record Option(String key, String text) {
+    }
+
+    public record ReviewQuestion(
+            String key,
+            QuestionType type,
+            String focus,
+            Difficulty difficulty,
+            String subject,
+            String relation,
+            String object,
+            String mid,
+            String prompt,
+            List<Option> options,
+            String correctKey) {
+    }
+
+    private static final Map<String, String> RELATION_LABELS;
+
+    static {
+        Map<String, String> labels = new LinkedHashMap<>();
+        labels.put("DEPENDS_ON", "依赖");
+        labels.put("RELATED_TO", "相关");
+        labels.put("IS_A", "属于（是一种）");
+        labels.put("USED_IN", "用于");
+        labels.put("CREATED_BY", "由…创建");
+        RELATION_LABELS = Collections.unmodifiableMap(labels);
+    }
+
+    private ReviewQuestionService() {
+    }
+
+    public static String labelOf(String relation) {
+        return RELATION_LABELS.getOrDefault(relation, relation);
+    }
+
+    // ==================== 闸门一：结构过滤 ====================
+
+    /**
+     * 结构闸门：把「有歧义、或在正文里根本对不上」的边先剔掉。
+     *
+     * <p>五条判据都对应一种会让题目无解的结构：
+     * <ul>
+     *   <li>自环：A 和 A 什么关系，题面就说不通；</li>
+     *   <li>名字互相包含（「分块」与「分块大小」）：选项里两个看起来一样，没法选；</li>
+     *   <li>同一对节点多种关系类型：问「什么关系」有两个正确答案；</li>
+     *   <li>反向边（A→B 且 B→A）：方向题没有唯一答案；</li>
+     *   <li>重复边：同一道题会被反复出。</li>
+     * </ul>
+     */
+    public static List<GraphTopology.Edge> filterEdges(GraphTopology topology, Set<String> allowedRelations) {
+        if (topology == null || topology.edges() == null || topology.edges().isEmpty()) {
+            return List.of();
+        }
+        Set<String> allowed = allowedRelations == null ? Set.of() : allowedRelations;
+
+        // 先统计：无序节点对 -> 关系类型集合；有向边 -> 存在性
+        Map<String, Set<String>> pairTypes = new HashMap<>();
+        Set<String> directed = new HashSet<>();
+        for (GraphTopology.Edge edge : topology.edges()) {
+            String a = normalize(edge.source());
+            String b = normalize(edge.target());
+            String type = edge.relationship();
+            if (a.isEmpty() || b.isEmpty() || a.equals(b) || !allowed.contains(type)) {
+                continue;
+            }
+            pairTypes.computeIfAbsent(pairKey(a, b), k -> new HashSet<>()).add(type);
+            directed.add(directedKey(a, type, b));
+        }
+
+        List<GraphTopology.Edge> kept = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (GraphTopology.Edge edge : topology.edges()) {
+            String a = normalize(edge.source());
+            String b = normalize(edge.target());
+            String type = edge.relationship();
+            if (a.isEmpty() || b.isEmpty() || a.equals(b)) {
+                continue;
+            }
+            if (a.length() < MIN_NAME_LENGTH || b.length() < MIN_NAME_LENGTH) {
+                continue;
+            }
+            if (!allowed.contains(type)) {
+                continue;
+            }
+            if (a.contains(b) || b.contains(a)) {
+                continue;
+            }
+            if (pairTypes.getOrDefault(pairKey(a, b), Set.of()).size() > 1) {
+                continue;
+            }
+            if (directed.contains(directedKey(b, type, a))) {
+                continue;
+            }
+            if (!seen.add(directedKey(a, type, b))) {
+                continue;
+            }
+            kept.add(edge);
+        }
+        return kept;
+    }
+
+    // ==================== 闸门二：出处核验 ====================
+
+    /**
+     * 出处核验：一对概念的边，必须能在同一篇笔记正文里同时找到这两个名字（且相距不远）。
+     *
+     * <p>这一步拦的是「抽取把两段不相干的内容连起来」这类错边——
+     * 而这种错边的题目最危险：它会罚对了人（你答对笔记里真正写的关系，被判错）。
+     *
+     * <p>名字比对<b>先归一化</b>（去空白 + 小写）。不归一化会漏：实测 46 条误报里有 20 条是
+     * 「RAG 评测」与「RAG评测」的空格差异，看起来是脏数据，其实是同名。
+     */
+    public static List<GraphTopology.Edge> verifyBySource(List<GraphTopology.Edge> edges,
+                                                          Map<String, Set<Long>> conceptDocs,
+                                                          Map<Long, String> noteTexts) {
+        if (edges == null || edges.isEmpty() || conceptDocs == null || noteTexts == null) {
+            return List.of();
+        }
+        List<GraphTopology.Edge> kept = new ArrayList<>();
+        for (GraphTopology.Edge edge : edges) {
+            Set<Long> docsOfA = conceptDocs.getOrDefault(edge.source(), Set.of());
+            Set<Long> docsOfB = conceptDocs.getOrDefault(edge.target(), Set.of());
+            if (docsOfA.isEmpty() || docsOfB.isEmpty()) {
+                verifyByScanning(edge, noteTexts, kept);
+                continue;
+            }
+            Set<Long> shared = new HashSet<>(docsOfA);
+            shared.retainAll(docsOfB);
+            if (shared.isEmpty()) {
+                continue;
+            }
+            String a = normalize(edge.source());
+            String b = normalize(edge.target());
+            int checked = 0;
+            for (Long docId : shared) {
+                String raw = noteTexts.get(docId);
+                if (raw == null) {
+                    continue;
+                }
+                if (coOccur(raw, a, b)) {
+                    kept.add(edge);
+                    break;
+                }
+                if (++checked >= MAX_DOCS_PER_EDGE) {
+                    break;
+                }
+            }
+        }
+        return kept;
+    }
+
+    /**
+     * 概念名在图里有、但 CONTAINS 关系缺失时的兜底：直接扫全部正文。
+     *
+     * <p>正常情况走不到这里（实体都是解析时从某篇笔记写进来的），
+     * 但手工纠错、合并实体之后可能出现「概念在、来源没了」的节点，
+     * 这时如果直接丢掉它，用户会看到「图谱里有这个概念却永远出不了题」。
+     */
+    private static void verifyByScanning(GraphTopology.Edge edge, Map<Long, String> noteTexts,
+                                         List<GraphTopology.Edge> kept) {
+        String a = normalize(edge.source());
+        String b = normalize(edge.target());
+        for (String raw : noteTexts.values()) {
+            if (raw != null && coOccur(raw, a, b)) {
+                kept.add(edge);
+                return;
+            }
+        }
+    }
+
+    static boolean coOccur(String raw, String a, String b) {
+        if (raw == null || a.isEmpty() || b.isEmpty()) {
+            return false;
+        }
+        String text = normalize(raw);
+        int from = 0;
+        int index = text.indexOf(a, from);
+        while (index >= 0) {
+            int start = Math.max(0, index - PROXIMITY_WINDOW);
+            int end = Math.min(text.length(), index + a.length() + PROXIMITY_WINDOW);
+            if (text.substring(start, end).contains(b)) {
+                return true;
+            }
+            from = index + 1;
+            index = text.indexOf(a, from);
+        }
+        return false;
+    }
+
+    // ==================== 出题 ====================
+
+    /**
+     * 生成一轮题目。
+     *
+     * @param usableEdges 已通过结构闸门与出处核验的边
+     * @param testedCount 概念 -> 历史作答次数（用于「没测过的概念优先」）
+     * @param excludeKeys 近期已出过的题目指纹
+     */
+    public static List<ReviewQuestion> generate(List<GraphTopology.Edge> usableEdges,
+                                                Map<String, Integer> testedCount,
+                                                Set<String> excludeKeys,
+                                                int size,
+                                                Random random) {
+        if (usableEdges == null || usableEdges.isEmpty() || size <= 0) {
+            return List.of();
+        }
+        Random rnd = random == null ? new Random() : random;
+        Map<String, Integer> tested = testedCount == null ? Map.of() : testedCount;
+        Set<String> exclude = excludeKeys == null ? Set.of() : excludeKeys;
+
+        Map<String, Set<String>> outTypes = new HashMap<>();
+        Map<String, Set<String>> inTypes = new HashMap<>();
+        Map<String, Set<String>> outNeighbors = new HashMap<>();
+        Set<String> allTypes = new HashSet<>();
+        Set<String> allNodes = new HashSet<>();
+        for (GraphTopology.Edge edge : usableEdges) {
+            outTypes.computeIfAbsent(edge.source(), k -> new HashSet<>()).add(edge.relationship());
+            inTypes.computeIfAbsent(edge.target(), k -> new HashSet<>()).add(edge.relationship());
+            outNeighbors.computeIfAbsent(edge.source(), k -> new HashSet<>()).add(edge.target());
+            allTypes.add(edge.relationship());
+            allNodes.add(edge.source());
+            allNodes.add(edge.target());
+        }
+
+        List<ReviewQuestion> candidates = new ArrayList<>();
+        for (GraphTopology.Edge edge : usableEdges) {
+            ReviewQuestion relation = relationQuestion(edge, outTypes, inTypes, allTypes, rnd);
+            if (relation != null) {
+                candidates.add(relation);
+            }
+            if (!RELATED_TO.equals(edge.relationship())) {
+                candidates.add(directionQuestion(edge, rnd));
+            }
+        }
+        candidates.addAll(multihopQuestions(usableEdges, outNeighbors, allNodes, rnd));
+
+        List<ReviewQuestion> pool = new ArrayList<>();
+        for (ReviewQuestion question : candidates) {
+            if (!exclude.contains(question.key())) {
+                pool.add(question);
+            }
+        }
+        // 先洗牌再用稳定排序，让「没测过的概念」「难题」在同等条件下优先，同优先级内部随机
+        Collections.shuffle(pool, rnd);
+        pool.sort(Comparator
+                .comparingInt((ReviewQuestion q) -> tested.getOrDefault(q.focus(), 0) == 0 ? 0 : 1)
+                .thenComparingInt(q -> rank(q.difficulty())));
+
+        return pick(interleaveByType(pool), size, rnd);
+    }
+
+    /**
+     * 按题型轮转交织。
+     *
+     * <p>不交织的话，三种题在池子里的数量差三倍（多跳 793、关系 519、方向 314），
+     * 排序又只看难度，一整轮就会全是「中间概念是谁」——同一种题连做 20 遍，
+     * 考出来的信息比填空题还单一。
+     */
+    private static List<ReviewQuestion> interleaveByType(List<ReviewQuestion> sorted) {
+        List<List<ReviewQuestion>> buckets = new ArrayList<>();
+        for (QuestionType type : QuestionType.values()) {
+            List<ReviewQuestion> bucket = new ArrayList<>();
+            for (ReviewQuestion question : sorted) {
+                if (question.type() == type) {
+                    bucket.add(question);
+                }
+            }
+            buckets.add(bucket);
+        }
+        List<ReviewQuestion> ordered = new ArrayList<>(sorted.size());
+        int index = 0;
+        boolean any = true;
+        while (any) {
+            any = false;
+            for (List<ReviewQuestion> bucket : buckets) {
+                if (index < bucket.size()) {
+                    ordered.add(bucket.get(index));
+                    any = true;
+                }
+            }
+            index++;
+        }
+        return ordered;
+    }
+
+    /**
+     * 按名额挑题：概念上限 + RELATED_TO 比例做两轮，题库太小时第三轮全放开。
+     *
+     * <p>第三轮是必要的：新用户只有三五条关系时，前两轮会把题目卡到 0 道，
+     * 那时「均衡」没有意义，先让他考得起来。
+     */
+    private static List<ReviewQuestion> pick(List<ReviewQuestion> pool, int size, Random random) {
+        List<ReviewQuestion> picked = new ArrayList<>(size);
+        List<ReviewQuestion> overflow = new ArrayList<>();
+        Map<String, Integer> perFocus = new HashMap<>();
+        int relatedBudget = (int) Math.floor(size * MAX_RELATED_TO_RATIO);
+        int relatedUsed = 0;
+
+        for (ReviewQuestion question : pool) {
+            if (picked.size() >= size) {
+                break;
+            }
+            if (perFocus.getOrDefault(question.focus(), 0) >= MAX_PER_CONCEPT) {
+                overflow.add(question);
+                continue;
+            }
+            if (RELATED_TO.equals(question.relation()) && relatedUsed >= relatedBudget) {
+                overflow.add(question);
+                continue;
+            }
+            picked.add(question);
+            perFocus.merge(question.focus(), 1, Integer::sum);
+            if (RELATED_TO.equals(question.relation())) {
+                relatedUsed++;
+            }
+        }
+
+        // 第二轮：放宽 RELATED_TO 比例，仍守概念名额
+        if (picked.size() < size) {
+            for (ReviewQuestion question : overflow) {
+                if (picked.size() >= size) {
+                    break;
+                }
+                if (perFocus.getOrDefault(question.focus(), 0) >= MAX_PER_CONCEPT) {
+                    continue;
+                }
+                picked.add(question);
+                perFocus.merge(question.focus(), 1, Integer::sum);
+            }
+        }
+
+        // 第三轮：题库太小，概念名额也放开（否则一道题都出不了）
+        if (picked.size() < size) {
+            for (ReviewQuestion question : pool) {
+                if (picked.size() >= size) {
+                    break;
+                }
+                if (!picked.contains(question)) {
+                    picked.add(question);
+                }
+            }
+        }
+
+        Collections.shuffle(picked, random);
+        return picked;
+    }
+
+    private static ReviewQuestion relationQuestion(GraphTopology.Edge edge,
+                                                   Map<String, Set<String>> outTypes,
+                                                   Map<String, Set<String>> inTypes,
+                                                   Set<String> allTypes,
+                                                   Random random) {
+        String correct = edge.relationship();
+        // 近邻干扰项：主语的其他出边类型 + 宾语的其他入边类型。
+        // 这两类是「同一片语境里出现过的关系」，比全库随机抽的更难，也更像真错。
+        Set<String> near = new TreeSet<>();
+        near.addAll(outTypes.getOrDefault(edge.source(), Set.of()));
+        near.addAll(inTypes.getOrDefault(edge.target(), Set.of()));
+        near.remove(correct);
+
+        List<String> distractors = new ArrayList<>(near);
+        if (distractors.size() > MAX_OPTIONS - 1) {
+            distractors = new ArrayList<>(distractors.subList(0, MAX_OPTIONS - 1));
+        }
+        if (distractors.size() < MAX_OPTIONS - 1) {
+            List<String> rest = new ArrayList<>(new TreeSet<>(allTypes));
+            rest.remove(correct);
+            rest.removeAll(distractors);
+            Collections.shuffle(rest, random);
+            for (String type : rest) {
+                if (distractors.size() >= MAX_OPTIONS - 1) {
+                    break;
+                }
+                distractors.add(type);
+            }
+        }
+        if (distractors.isEmpty()) {
+            // 全库只有一种关系类型时出不了选择题（选项都一样）
+            return null;
+        }
+
+        Difficulty difficulty = near.size() >= MAX_OPTIONS - 1 ? Difficulty.HARD
+                : near.isEmpty() ? Difficulty.EASY : Difficulty.NORMAL;
+
+        List<Option> options = new ArrayList<>();
+        options.add(new Option(correct, labelOf(correct)));
+        for (String type : distractors) {
+            options.add(new Option(type, labelOf(type)));
+        }
+        Collections.shuffle(options, random);
+
+        String prompt = "「" + edge.source() + "」和「" + edge.target() + "」之间是什么关系？";
+        return new ReviewQuestion(key(QuestionType.RELATION, edge.source(), correct, edge.target(), null),
+                QuestionType.RELATION, edge.source(), difficulty,
+                edge.source(), correct, edge.target(), null,
+                prompt, List.copyOf(options), correct);
+    }
+
+    /**
+     * 方向题：给两个方向相反的说法，问哪个对。
+     *
+     * <p>只对非 RELATED_TO 出——「相关」本身是对称的，问方向没有意义，
+     * 强行出题会变成「两个都对吧」的无效题。
+     */
+    private static ReviewQuestion directionQuestion(GraphTopology.Edge edge, Random random) {
+        String label = labelOf(edge.relationship());
+        String forward = "「" + edge.source() + "」→「" + edge.target() + "」（" + label + "）";
+        String reverse = "「" + edge.target() + "」→「" + edge.source() + "」（" + label + "）";
+        List<Option> options = new ArrayList<>();
+        options.add(new Option("F", forward));
+        options.add(new Option("R", reverse));
+        Collections.shuffle(options, random);
+
+        String prompt = "笔记里记录的「" + edge.source() + "」与「" + edge.target()
+                + "」之间的关系是「" + label + "」。下面哪一句是对的？";
+        return new ReviewQuestion(key(QuestionType.DIRECTION, edge.source(), edge.relationship(), edge.target(), null),
+                QuestionType.DIRECTION, edge.source(), Difficulty.NORMAL,
+                edge.source(), edge.relationship(), edge.target(), null,
+                prompt, List.copyOf(options), "F");
+    }
+
+    /**
+     * 多跳题：A 经过一个中间概念到 C，问中间是谁。
+     *
+     * <p>只出「中间节点唯一」的对：如果 A→X→C 和 A→Y→C 同时成立，
+     * 这道题就有两个正确答案，必须整对排除（实测 768 对里有 24 对是这种）。
+     */
+    private static List<ReviewQuestion> multihopQuestions(List<GraphTopology.Edge> edges,
+                                                          Map<String, Set<String>> outNeighbors,
+                                                          Set<String> allNodes,
+                                                          Random random) {
+        Map<String, Set<String>> mids = new HashMap<>();
+        Map<String, String> firstRelation = new HashMap<>();
+        for (GraphTopology.Edge first : edges) {
+            String start = first.source();
+            String mid = first.target();
+            Set<String> nexts = outNeighbors.get(mid);
+            if (nexts == null) {
+                continue;
+            }
+            for (String end : nexts) {
+                if (end.equals(start) || end.equals(mid) || start.equals(mid)) {
+                    continue;
+                }
+                String pair = start + KEY_SEP + end;
+                mids.computeIfAbsent(pair, k -> new HashSet<>()).add(mid);
+                firstRelation.put(pair + KEY_SEP + mid, first.relationship());
+            }
+        }
+
+        List<String> nodePool = new ArrayList<>(allNodes);
+        List<ReviewQuestion> questions = new ArrayList<>();
+        for (Map.Entry<String, Set<String>> entry : mids.entrySet()) {
+            if (entry.getValue().size() != 1) {
+                continue;
+            }
+            String[] pair = entry.getKey().split(KEY_SEP, -1);
+            String start = pair[0];
+            String end = pair[1];
+            String mid = entry.getValue().iterator().next();
+
+            List<String> distractors = new ArrayList<>();
+            Set<String> neighbors = outNeighbors.getOrDefault(start, Set.of());
+            List<String> nearNeighbors = new ArrayList<>(neighbors);
+            nearNeighbors.remove(end);
+            nearNeighbors.remove(mid);
+            Collections.shuffle(nearNeighbors, random);
+            for (String candidate : nearNeighbors) {
+                if (distractors.size() >= MAX_OPTIONS - 1) {
+                    break;
+                }
+                distractors.add(candidate);
+            }
+            if (distractors.size() < MAX_OPTIONS - 1) {
+                List<String> rest = new ArrayList<>(nodePool);
+                rest.remove(start);
+                rest.remove(end);
+                rest.remove(mid);
+                rest.removeAll(distractors);
+                Collections.shuffle(rest, random);
+                for (String candidate : rest) {
+                    if (distractors.size() >= MAX_OPTIONS - 1) {
+                        break;
+                    }
+                    distractors.add(candidate);
+                }
+            }
+
+            List<Option> options = new ArrayList<>();
+            options.add(new Option(mid, mid));
+            for (String candidate : distractors) {
+                options.add(new Option(candidate, candidate));
+            }
+            Collections.shuffle(options, random);
+
+            String prompt = "从「" + start + "」出发，只经过一个中间概念就能到达「" + end
+                    + "」。中间这个概念是？";
+            // 干扰项若本身就是 start 的邻居，说明「看着能连上但不通向 end」，更难
+            long nearCount = distractors.stream().filter(neighbors::contains).count();
+            Difficulty difficulty = nearCount >= 2 ? Difficulty.HARD
+                    : nearCount == 1 ? Difficulty.NORMAL : Difficulty.EASY;
+            questions.add(new ReviewQuestion(
+                    key(QuestionType.MULTIHOP, start, firstRelation.getOrDefault(entry.getKey() + KEY_SEP + mid, ""), end, mid),
+                    QuestionType.MULTIHOP, mid, difficulty,
+                    start, firstRelation.getOrDefault(entry.getKey() + KEY_SEP + mid, ""), end, mid,
+                    prompt, List.copyOf(options), mid));
+        }
+        return questions;
+    }
+
+    // ==================== 工具 ====================
+
+    public static String key(QuestionType type, String subject, String relation, String object, String mid) {
+        return type.name() + KEY_JOIN + subject + KEY_JOIN + relation + KEY_JOIN + object
+                + KEY_JOIN + (mid == null ? "" : mid);
+    }
+
+    public static String keyOf(String type, String subject, String relation, String object, String mid) {
+        return type + KEY_JOIN + subject + KEY_JOIN + relation + KEY_JOIN + object
+                + KEY_JOIN + (mid == null ? "" : mid);
+    }
+
+    private static int rank(Difficulty difficulty) {
+        if (difficulty == Difficulty.HARD) {
+            return 0;
+        }
+        return difficulty == Difficulty.NORMAL ? 1 : 2;
+    }
+
+    private static String pairKey(String a, String b) {
+        return a.compareTo(b) <= 0 ? a + KEY_SEP + b : b + KEY_SEP + a;
+    }
+
+    private static String directedKey(String a, String type, String b) {
+        return a + KEY_SEP + type + KEY_SEP + b;
+    }
+
+    /** 归一化：去全部空白 + 小写。中文名里的空格是抽取噪声，不是语义 */
+    static String normalize(String value) {
+        if (value == null) {
+            return "";
+        }
+        return value.replaceAll("\\s+", "").toLowerCase(Locale.ROOT);
+    }
+}

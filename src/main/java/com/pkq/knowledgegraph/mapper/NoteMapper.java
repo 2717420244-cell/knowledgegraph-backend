@@ -4,7 +4,11 @@ import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.pkq.knowledgegraph.model.entity.Note;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
+import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
+
+import java.util.Collection;
+import java.util.List;
 
 @Mapper
 public interface NoteMapper extends BaseMapper<Note> {
@@ -29,4 +33,16 @@ public interface NoteMapper extends BaseMapper<Note> {
      */
     @Update("UPDATE note SET status = 'draft' WHERE id = #{id} AND status = 'parsing'")
     int releaseParsing(@Param("id") Long id);
+
+    /**
+     * 只取正文（复习出题的「出处核验」用）。
+     *
+     * <p>只 select id 与 content：48 篇笔记的正文一次读回来是几十 KB，
+     * 但把 title 等列也带上没有意义——核验只看正文里有没有那两个概念名。
+     */
+    @Select("<script>"
+            + "SELECT id, content FROM note WHERE user_id = #{userId} AND deleted = 0 "
+            + "AND id IN <foreach collection='ids' item='id' open='(' separator=',' close=')'>#{id}</foreach>"
+            + "</script>")
+    List<Note> selectContents(@Param("userId") Long userId, @Param("ids") Collection<Long> ids);
 }
