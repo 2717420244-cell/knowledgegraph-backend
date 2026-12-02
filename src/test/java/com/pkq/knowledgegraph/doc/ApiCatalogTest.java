@@ -7,10 +7,12 @@ import com.pkq.knowledgegraph.controller.GraphController;
 import com.pkq.knowledgegraph.controller.NoteController;
 import com.pkq.knowledgegraph.controller.ParseController;
 import com.pkq.knowledgegraph.controller.PromptController;
+import com.pkq.knowledgegraph.controller.ReviewController;
 import com.pkq.knowledgegraph.controller.UserController;
 import org.junit.jupiter.api.Test;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -39,6 +41,7 @@ class ApiCatalogTest {
             GraphController.class,
             ChatController.class,
             PromptController.class,
+            ReviewController.class,
             UserController.class,
             ApiDocController.class
     );
@@ -54,6 +57,7 @@ class ApiCatalogTest {
                 GetMapping get = method.getAnnotation(GetMapping.class);
                 PostMapping post = method.getAnnotation(PostMapping.class);
                 PutMapping put = method.getAnnotation(PutMapping.class);
+                PatchMapping patch = method.getAnnotation(PatchMapping.class);
                 DeleteMapping delete = method.getAnnotation(DeleteMapping.class);
                 if (get != null) {
                     verb = "GET";
@@ -61,6 +65,9 @@ class ApiCatalogTest {
                 } else if (post != null) {
                     verb = "POST";
                     suffix = first(post.value());
+                } else if (patch != null) {
+                    verb = "PATCH";
+                    suffix = first(patch.value());
                 } else if (put != null) {
                     verb = "PUT";
                     suffix = first(put.value());

@@ -41,4 +41,10 @@ public class ReviewMasteryVO {
 
     /** 未测过的概念（按图谱度数无关，随机取若干），最多 10 个 */
     private List<String> untestedConcepts;
+
+    /**
+     * 掌握度按主题分组（来自 {@link GraphTopicAlgorithm} 的标签传播聚簇）。
+     * 排序：先「有薄弱/凑合概念的主题」（最该补的在前），再按 size 降序；未归类排最后。
+     */
+    private List<ReviewTopicStat> topicStats;
 }

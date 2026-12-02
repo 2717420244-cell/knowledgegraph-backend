@@ -7,12 +7,14 @@ import com.pkq.knowledgegraph.model.dto.ReviewAnswerRequest;
 import com.pkq.knowledgegraph.model.entity.Note;
 import com.pkq.knowledgegraph.model.entity.ReviewRecord;
 import com.pkq.knowledgegraph.model.vo.GraphTopology;
+import com.pkq.knowledgegraph.model.vo.GraphTopicsVO;
 import com.pkq.knowledgegraph.model.vo.ReviewAnswerVO;
 import com.pkq.knowledgegraph.model.vo.ReviewConceptStat;
 import com.pkq.knowledgegraph.model.vo.ReviewFocusStat;
 import com.pkq.knowledgegraph.model.vo.ReviewMasteryVO;
 import com.pkq.knowledgegraph.model.vo.ReviewQuestionVO;
 import com.pkq.knowledgegraph.model.vo.ReviewSessionVO;
+import com.pkq.knowledgegraph.model.vo.ReviewTopicStat;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -320,9 +322,87 @@ public class ReviewService {
         }
         vo.setUntestedConcepts(untested);
 
+        // 掌握度按主题分组：平铺的薄弱清单只说「哪几个点不会」，按主题聚起来才能回答「这块是不是整体没吃透」
+        GraphTopicsVO topicsVo = GraphTopicAlgorithm.cluster(topology);
+        vo.setTopicStats(buildTopicStats(topicsVo, stats));
+
         log.info("掌握度 user={} 概念={} 已测={} 作答={} 正确率={}", userId, conceptCount,
                 stats.size(), totalAnswers, String.format(Locale.ROOT, "%.2f", vo.getCorrectRate()));
         return vo;
+    }
+
+    /**
+     * 把每概念的作答统计聚合到主题上。
+     *
+     * <p>主题归属来自标签传播聚簇的 assignments（概念→主题 id），聚簇是纯结构计算、
+     * 结果可复现，不额外调 Neo4j。排序让「最该补的主题」排在前面：
+     * 先按 薄弱+凑合 概念数降序，再按 size 降序；未归类（topicId=-1）排最后。
+     */
+    private static List<ReviewTopicStat> buildTopicStats(GraphTopicsVO topicsVo,
+                                                         List<ReviewFocusStat> stats) {
+        Map<String, Integer> assignments = topicsVo.getAssignments() == null
+                ? Map.of() : topicsVo.getAssignments();
+
+        // 主题 id → 聚行；先建满全部主题，没测过的也要出现（「还没测」本身就是信息）
+        Map<Integer, ReviewTopicStat> byId = new HashMap<>();
+        if (topicsVo.getTopics() != null) {
+            for (GraphTopicsVO.Topic t : topicsVo.getTopics()) {
+                ReviewTopicStat row = new ReviewTopicStat();
+                row.setTopicId(t.getId());
+                row.setTopicName(t.getName());
+                row.setSize(t.getSize());
+                byId.put(t.getId(), row);
+            }
+        }
+
+        // 每主题的题数/对题数累加器，用于按「题目数」加权算主题正确率——
+        // 测了 20 题的概念不该和测了 2 题的等权
+        Map<Integer, int[]> totalsByTopic = new HashMap<>();
+        for (ReviewFocusStat stat : stats) {
+            int total = stat.getTotal() == null ? 0 : stat.getTotal();
+            int right = stat.getRightCount() == null ? 0 : stat.getRightCount();
+            if (total <= 0 || stat.getFocus() == null) {
+                continue;
+            }
+            Integer topicId = assignments.getOrDefault(stat.getFocus(), -1);
+            ReviewTopicStat row = byId.get(topicId);
+            if (row == null) {
+                // 概念在图里但聚簇没给归属（理论上不会发生），兜一行「未归类」
+                row = byId.computeIfAbsent(topicId, k -> {
+                    ReviewTopicStat un = new ReviewTopicStat();
+                    un.setTopicId(k);
+                    un.setTopicName("未归类");
+                    return un;
+                });
+            }
+            row.setTested(row.getTested() + 1);
+            double rate = (double) right / total;
+            switch (levelOf(total, rate)) {
+                case "MASTERED" -> row.setMastered(row.getMastered() + 1);
+                case "SHAKY" -> row.setShaky(row.getShaky() + 1);
+                case "WEAK" -> row.setWeak(row.getWeak() + 1);
+                default -> row.setProbing(row.getProbing() + 1);
+            }
+            int[] acc = totalsByTopic.computeIfAbsent(topicId, k -> new int[2]);
+            acc[0] += total;
+            acc[1] += right;
+        }
+        for (Map.Entry<Integer, int[]> e : totalsByTopic.entrySet()) {
+            ReviewTopicStat row = byId.get(e.getKey());
+            if (row != null) {
+                int[] acc = e.getValue();
+                row.setRate(acc[0] == 0 ? 0 : (double) acc[1] / acc[0]);
+            }
+        }
+
+        List<ReviewTopicStat> rows = new ArrayList<>(byId.values());
+        rows.sort(Comparator
+                .comparingInt((ReviewTopicStat r) -> r.getTopicId() == -1 ? 1 : 0)
+                .thenComparing(Comparator.comparingInt(
+                        (ReviewTopicStat r) -> r.getWeak() + r.getShaky()).reversed())
+                .thenComparing(Comparator.comparingInt(ReviewTopicStat::getSize).reversed())
+                .thenComparing(ReviewTopicStat::getTopicName));
+        return rows;
     }
 
     /**

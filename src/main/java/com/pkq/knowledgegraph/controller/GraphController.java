@@ -6,10 +6,12 @@ import com.pkq.knowledgegraph.model.vo.GraphNodeDetailVO;
 import com.pkq.knowledgegraph.model.vo.GraphNodeVO;
 import com.pkq.knowledgegraph.model.vo.GraphStatsVO;
 import com.pkq.knowledgegraph.model.vo.GraphGapsVO;
+import com.pkq.knowledgegraph.model.vo.GraphTopicsVO;
 import com.pkq.knowledgegraph.model.vo.GraphVO;
 import com.pkq.knowledgegraph.model.vo.Result;
 import com.pkq.knowledgegraph.security.UserPrincipal;
 import com.pkq.knowledgegraph.service.GraphGapService;
+import com.pkq.knowledgegraph.service.GraphTopicService;
 import com.pkq.knowledgegraph.service.Neo4jGraphService;
 import lombok.RequiredArgsConstructor;
 import jakarta.validation.Valid;
@@ -33,6 +35,7 @@ public class GraphController {
 
     private final Neo4jGraphService neo4jGraphService;
     private final GraphGapService graphGapService;
+    private final GraphTopicService graphTopicService;
 
     /**
      * 全图概览。前端首屏加载用。
@@ -91,6 +94,18 @@ public class GraphController {
     @GetMapping("/gaps")
     public Result<GraphGapsVO> gaps() {
         return Result.ok(graphGapService.gaps(getCurrentUserId()));
+    }
+
+    /**
+     * 主题聚簇（社区发现）。主题页、图谱着色、按主题分组的掌握度用。
+     *
+     * <p>标签传播算法，纯 Java O(V+E)，不装 GDS、不调大模型；同一份图两次调用
+     * 结果完全一致（确定性平局规则），可复现。
+     * GET /api/graph/topics
+     */
+    @GetMapping("/topics")
+    public Result<GraphTopicsVO> topics() {
+        return Result.ok(graphTopicService.topics(getCurrentUserId()));
     }
 
     /**
