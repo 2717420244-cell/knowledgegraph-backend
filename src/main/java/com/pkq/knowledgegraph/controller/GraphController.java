@@ -11,6 +11,7 @@ import com.pkq.knowledgegraph.model.vo.GraphTopicsVO;
 import com.pkq.knowledgegraph.model.vo.GraphVO;
 import com.pkq.knowledgegraph.model.vo.Result;
 import com.pkq.knowledgegraph.security.UserPrincipal;
+import com.pkq.knowledgegraph.service.GraphCorrectionService;
 import com.pkq.knowledgegraph.service.GraphGapService;
 import com.pkq.knowledgegraph.service.GraphPathService;
 import com.pkq.knowledgegraph.service.GraphTopicService;
@@ -39,6 +40,7 @@ public class GraphController {
     private final GraphGapService graphGapService;
     private final GraphTopicService graphTopicService;
     private final GraphPathService graphPathService;
+    private final GraphCorrectionService graphCorrectionService;
 
     /**
      * 全图概览。前端首屏加载用。
@@ -148,46 +150,60 @@ public class GraphController {
 
     /**
      * 改一条关系的类型。
+     *
+     * <p>改完还要登记「旧三要素已被人工否定」：重解析时 saveGraph 是 MERGE，
+     * 不登记的话模型输出的旧类型边会原样复活、和新类型并存（缺陷 F-10）。
      * PATCH /api/graph/edge
      */
     @PatchMapping("/edge")
     public Result<Void> updateEdge(@Valid @RequestBody UpdateEdgeRequest request) {
+        Long userId = getCurrentUserId();
         neo4jGraphService.updateEdge(request.getSource(), request.getRelation(),
-                request.getTarget(), request.getNewRelation(), getCurrentUserId());
+                request.getTarget(), request.getNewRelation(), userId);
+        graphCorrectionService.recordEdgeDelete(request.getSource(), request.getRelation(),
+                request.getTarget(), userId);
         return Result.ok();
     }
 
     /**
-     * 删一条关系。
+     * 删一条关系。删完登记，防止重解析复活（缺陷 F-10）。
      * DELETE /api/graph/edge?source=Agent&relation=DEPENDS_ON&target=Harness
      */
     @DeleteMapping("/edge")
     public Result<Void> deleteEdge(@RequestParam String source,
                                    @RequestParam String relation,
                                    @RequestParam String target) {
-        neo4jGraphService.deleteEdge(source, relation, target, getCurrentUserId());
+        Long userId = getCurrentUserId();
+        neo4jGraphService.deleteEdge(source, relation, target, userId);
+        graphCorrectionService.recordEdgeDelete(source, relation, target, userId);
         return Result.ok();
     }
 
     /**
      * 删一个实体节点（连同它的关系与「出自笔记」边）。
+     * 删完登记，重解析抽到同名实体时不再写回（缺陷 F-10）。
      * DELETE /api/graph/node?name=RAG
      */
     @DeleteMapping("/node")
     public Result<Void> deleteNode(@RequestParam String name) {
-        neo4jGraphService.deleteNode(name, getCurrentUserId());
+        Long userId = getCurrentUserId();
+        neo4jGraphService.deleteNode(name, userId);
+        graphCorrectionService.recordNodeDelete(name, userId);
         return Result.ok();
     }
 
     /**
      * 合并重复实体：from 合并到 to，关系重连并去重。
+     * 合并完登记，重解析抽到 from 时自动重定向到 to（缺陷 F-10）。
      * POST /api/graph/node/merge
      *
      * @return 重连的关系条数
      */
     @PostMapping("/node/merge")
     public Result<Integer> mergeNodes(@Valid @RequestBody MergeNodeRequest request) {
-        int moved = neo4jGraphService.mergeNodes(request.getFrom(), request.getTo(), getCurrentUserId());
+        Long userId = getCurrentUserId();
+        int moved = neo4jGraphService.mergeNodes(request.getFrom(), request.getTo(), userId);
+        graphCorrectionService.recordNodeMerge(request.getFrom(), request.getTo(), userId);
         return Result.ok(moved);
     }
 

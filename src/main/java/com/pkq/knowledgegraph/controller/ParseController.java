@@ -6,7 +6,9 @@ import com.pkq.knowledgegraph.model.vo.NoteVO;
 import com.pkq.knowledgegraph.model.vo.ParseResultVO;
 import com.pkq.knowledgegraph.model.vo.Result;
 import com.pkq.knowledgegraph.security.UserPrincipal;
+import com.pkq.knowledgegraph.service.CorrectionFilter;
 import com.pkq.knowledgegraph.service.EntityNormalizer;
+import com.pkq.knowledgegraph.service.GraphCorrectionService;
 import com.pkq.knowledgegraph.service.LlmExtractionService;
 import com.pkq.knowledgegraph.service.Neo4jGraphService;
 import com.pkq.knowledgegraph.service.NoteService;
@@ -28,6 +30,7 @@ public class ParseController {
     private final EntityNormalizer entityNormalizer;
     private final RateLimitService rateLimitService;
     private final ParseCacheService parseCacheService;
+    private final GraphCorrectionService graphCorrectionService;
 
     /**
      * 触发笔记解析：抽取实体关系写入 Neo4j。
@@ -65,6 +68,13 @@ public class ParseController {
             // 4.5 实体归一化：「RAG / RAG 技术 / 检索增强生成」写库前合并成一个节点，
             //     否则图谱里同一个概念会裂成好几个，边也连不上
             extraction = entityNormalizer.normalize(extraction);
+
+            // 4.6 应用人工纠错登记（缺陷 F-10）：saveGraph 是 MERGE 语义，
+            //     用户删过的边/点、改过的类型、合并过的实体都会被模型输出原样写回。
+            //     登记表记录的是「用户表达过的意图」，优先于模型 ——
+            //     删过的不再写入，合并过的重定向到目标名。
+            extraction = CorrectionFilter.apply(
+                    graphCorrectionService.loadFor(userId), extraction);
 
             // 5. 清掉上一次解析留下的痕迹（Document 的 CONTAINS 边 + 无人引用的孤儿实体）
             //    否则编辑过的笔记重解析后，旧实体会一直连着这篇笔记

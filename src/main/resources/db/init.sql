@@ -89,3 +89,20 @@ CREATE TABLE IF NOT EXISTS review_record (
     INDEX idx_user_focus (user_id, focus),
     INDEX idx_user_created (user_id, created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 人工纠错登记表：修 F-10（人工纠错被重新解析覆盖）
+-- 图谱页的删边/改类型/删点/合并成功后在这里留一条「用户表达过的意图」；
+-- 重新解析写图之前用它过滤模型输出：删过的不写回、合并过的重定向到目标名。
+-- 为什么放 MySQL 不放 Neo4j 属性：被删的节点会被 DETACH DELETE 物理清掉，属性没地方挂
+CREATE TABLE IF NOT EXISTS graph_correction (
+    id          BIGINT PRIMARY KEY AUTO_INCREMENT,
+    user_id     BIGINT       NOT NULL COMMENT '属于哪个用户',
+    kind        VARCHAR(16)  NOT NULL COMMENT 'EDGE_DELETE / NODE_DELETE / NODE_MERGE',
+    source      VARCHAR(128) NOT NULL COMMENT '边三要素之一 / 被删实体名 / 被合并实体名',
+    relation    VARCHAR(32)           COMMENT '仅 EDGE_DELETE：被删（或被改掉）的关系类型',
+    target      VARCHAR(128)          COMMENT '仅 EDGE_DELETE：边的目标实体名',
+    merged_into VARCHAR(128)          COMMENT '仅 NODE_MERGE：合并目标实体名',
+    created_at  DATETIME     DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_user (user_id),
+    INDEX idx_user_kind (user_id, kind)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
