@@ -6,11 +6,13 @@ import com.pkq.knowledgegraph.model.vo.GraphNodeDetailVO;
 import com.pkq.knowledgegraph.model.vo.GraphNodeVO;
 import com.pkq.knowledgegraph.model.vo.GraphStatsVO;
 import com.pkq.knowledgegraph.model.vo.GraphGapsVO;
+import com.pkq.knowledgegraph.model.vo.GraphPathVO;
 import com.pkq.knowledgegraph.model.vo.GraphTopicsVO;
 import com.pkq.knowledgegraph.model.vo.GraphVO;
 import com.pkq.knowledgegraph.model.vo.Result;
 import com.pkq.knowledgegraph.security.UserPrincipal;
 import com.pkq.knowledgegraph.service.GraphGapService;
+import com.pkq.knowledgegraph.service.GraphPathService;
 import com.pkq.knowledgegraph.service.GraphTopicService;
 import com.pkq.knowledgegraph.service.Neo4jGraphService;
 import lombok.RequiredArgsConstructor;
@@ -36,6 +38,7 @@ public class GraphController {
     private final Neo4jGraphService neo4jGraphService;
     private final GraphGapService graphGapService;
     private final GraphTopicService graphTopicService;
+    private final GraphPathService graphPathService;
 
     /**
      * 全图概览。前端首屏加载用。
@@ -106,6 +109,18 @@ public class GraphController {
     @GetMapping("/topics")
     public Result<GraphTopicsVO> topics() {
         return Result.ok(graphTopicService.topics(getCurrentUserId()));
+    }
+
+    /**
+     * 学习路径：以目标概念为终点，沿 DEPENDS_ON 反向找出全部前置知识并排出学习顺序。
+     *
+     * <p>Tarjan 缩点 + DAG 最长链分层，纯结构计算不调大模型 ——
+     * 路径的每一步都能在图谱里回查到那条依赖边。
+     * GET /api/graph/path?target=GraphRAG
+     */
+    @GetMapping("/path")
+    public Result<GraphPathVO> path(@RequestParam String target) {
+        return Result.ok(graphPathService.path(getCurrentUserId(), target));
     }
 
     /**

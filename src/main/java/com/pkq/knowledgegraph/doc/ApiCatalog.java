@@ -69,6 +69,8 @@ public final class ApiCatalog {
                     List.of(), null),
             new Endpoint("GET", "/api/graph/topics", "图谱", "主题聚簇：标签传播把概念分成 N 个主题，含每主题 top 概念、跨主题桥、概念→主题映射（纯结构计算，结果可复现）", true,
                     List.of(), null),
+            new Endpoint("GET", "/api/graph/path", "图谱", "学习路径：以目标概念为终点，沿 DEPENDS_ON 反向找前置知识并按依赖分层排序（Tarjan 缩点，纯结构计算）", true,
+                    List.of("target"), null),
             new Endpoint("GET", "/api/graph/relations", "图谱", "可选的关系类型（纠错时改类型用）", true,
                     List.of(), null),
             new Endpoint("GET", "/api/graph/export", "图谱", "全量图导出（不截断；概览为渲染性能截断到 300，导出要完整数据）", true,
