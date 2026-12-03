@@ -183,9 +183,11 @@ public class GraphRagService {
 
         // 2. 图谱检索：先两跳，链路太少时补三跳；再按命中实体/关系强度/枢纽/跳数打分排序。
         //    排序是必须的：Cypher 返回顺序取决于实体抽取顺序，枢纽实体会把真正相关的链路挤到后面
+        // F-11：命中实体先经别名词典展开再检索——问「LLM」也能从「大语言模型」出发建链路
+        List<String> queryEntities = expandQueryEntities(entities, userId);
         Map<String, Integer> degrees = loadDegrees(userId);
-        List<GraphPath> candidates = collectChains(entities, userId);
-        List<GraphPath> chains = PathScorer.rank(candidates, entities, degrees, MAX_RESPONSE_CHAINS);
+        List<GraphPath> candidates = collectChains(queryEntities, userId);
+        List<GraphPath> chains = PathScorer.rank(candidates, queryEntities, degrees, MAX_RESPONSE_CHAINS);
         List<RelationPath> paths = flattenEdges(chains);
         response.setChains(chains);
         response.setPaths(paths);
@@ -349,8 +351,7 @@ public class GraphRagService {
      * 为什么又不常驻三跳：三跳路径数是两跳的一个数量级，全量返回会把真正相关的短链挤下去，
      * 也让 Prompt 变长。所以用「链路太少才补」这个条件来控制代价。
      */
-    private List<GraphPath> collectChains(List<String> entities, Long userId) {
-        List<GraphPath> chains = new ArrayList<>();
+    private List<GraphPath> collectChains(List<String> entities, Long userId) {        List<GraphPath> chains = new ArrayList<>();
         Set<String> seen = new HashSet<>();
         collectChains(entities, 2, CHAINS_PER_ENTITY, userId, chains, seen);
         if (chains.size() < MIN_CHAINS_BEFORE_DEPTH3) {
@@ -396,6 +397,71 @@ public class GraphRagService {
     }
 
     /**
+     * F-11：把命中实体展开成「别名候选集」再交给子图提取。
+     *
+     * <p>入图时 {@link EntityNormalizer} 已经把「LLM」统一成「大语言模型」，
+     * 但问题文本里出现的是别名，{@link #collectChains} 的等值匹配召不回。
+     * 这里把每个命中实体经词典展开成同组全部写法，再用一条 Cypher 与图里
+     * 实际存在的节点求交集——词典只负责「哪些写法算同一个东西」，
+     * 图里有没有这个节点以数据库为准，避免把词典当事实（图里不存在
+     * 「检索增强生成」节点时，不该拿它去撑链路、稀释打分）。
+     *
+     * <p>打分也用展开后的名字集：链路里的节点名是图里的规范名，
+     * 用别名集打分反而全部 miss（hitCount=0），排序会退化。
+     */
+    private List<String> expandQueryEntities(List<String> entities, Long userId) {
+        if (entities == null || entities.isEmpty()) {
+            return entities == null ? List.of() : entities;
+        }
+        Set<String> candidates = new LinkedHashSet<>();
+        for (String hit : entities) {
+            if (hit == null || hit.isBlank()) continue;
+            candidates.add(hit);
+            candidates.addAll(EntityNormalizer.expandAliases(hit));
+        }
+        if (candidates.size() == entities.size()) {
+            return entities; // 词典没展开出任何新写法，直接用原列表
+        }
+        try {
+            // 图里的实体名一次性取回（本项目百级），在 Java 侧用与词典同一把尺子
+            // （EntityNormalizer.comparisonKey）比对——不在 Cypher 里重写去标点逻辑，
+            // 免得两处实现又只改一处（F-07 的老毛病）
+            Set<String> keys = candidates.stream()
+                    .map(EntityNormalizer::comparisonKey)
+                    .filter(k -> !k.isEmpty())
+                    .collect(java.util.stream.Collectors.toSet());
+            List<String> matched = new ArrayList<>();
+            neo4jClient.query("""
+                            MATCH (n {ownerId: $ownerId})
+                            WHERE %s
+                            RETURN DISTINCT trim(n.name) AS name
+                            """.formatted(ENTITY_LABEL_PREDICATE_N))
+                    .bind(userId).to("ownerId")
+                    .fetch()
+                    .all()
+                    .forEach(row -> {
+                        Object name = row.get("name");
+                        if (name == null) return;
+                        String n = String.valueOf(name);
+                        if (!n.isBlank() && keys.contains(EntityNormalizer.comparisonKey(n))) {
+                            matched.add(n);
+                        }
+                    });
+            // 兜底并入原始命中：命中集本来就出自图谱，正常情况下一定在交集里；
+            // Neo4j 抽风时至少不丢已有证据
+            Set<String> result = new LinkedHashSet<>(matched);
+            result.addAll(entities);
+            if (result.size() > entities.size()) {
+                log.info("别名展开: {} -> {}", entities, result);
+            }
+            return new ArrayList<>(result);
+        } catch (Exception e) {
+            log.warn("别名实体展开失败，退回原始命中实体: {}", e.getMessage());
+            return entities;
+        }
+    }
+
+    /**
      * 一次查出所有实体度数，供链路打分用。
      *
      * <p>不逐条链路查度数：那是 O(链路数) 次数据库往返。这里一次返回全部节点（本项目百级），
@@ -431,28 +497,47 @@ public class GraphRagService {
      * <p>只在抽取器返回空数组时触发。取最长的 3 个匹配，避免短词（"分""图"）抢在前面；
      * 长度 &lt; 2 的名字直接排除。这条兜底处理不了"问题里没直说但语义相关"的情况，
      * 那是抽取器的职责，所以它只兜底、不替代。
+     *
+     * <p>F-11：匹配在 Java 侧做——除了「问题包含实体名」，还认「问题包含实体名的
+     * 任一别名」（问「LLM 是什么」能命中图里的「大语言模型」）。词典与入图侧
+     * 共用 {@link EntityNormalizer}，两处一把尺子。
      */
     private List<String> matchEntitiesInGraph(String question, Long userId) {
         if (question == null || question.isBlank()) {
             return List.of();
         }
         try {
+            String questionKey = EntityNormalizer.comparisonKey(question);
             List<String> matched = new ArrayList<>();
             neo4jClient.query("""
                             MATCH (n {ownerId: $ownerId})
                             WHERE %s
                               AND size(trim(n.name)) >= 2
-                              AND toLower($question) CONTAINS toLower(trim(n.name))
                             RETURN DISTINCT trim(n.name) AS name
-                            ORDER BY size(trim(n.name)) DESC
-                            LIMIT 3
                             """.formatted(ENTITY_LABEL_PREDICATE_N))
-                    .bind(question).to("question")
                     .bind(userId).to("ownerId")
                     .fetch()
                     .all()
-                    .forEach(row -> matched.add(String.valueOf(row.get("name"))));
-            return matched;
+                    .forEach(row -> {
+                        Object name = row.get("name");
+                        if (name == null) return;
+                        String n = String.valueOf(name);
+                        String key = EntityNormalizer.comparisonKey(n);
+                        if (key.isEmpty() || !questionKey.contains(key)) {
+                            // 原名没命中时再看别名：问题写「LLM」、图里存「大语言模型」
+                            boolean aliasHit = EntityNormalizer.expandAliases(n).stream()
+                                    .anyMatch(form -> form.length() >= 2 && questionKey.contains(form));
+                            if (!aliasHit) {
+                                return;
+                            }
+                        }
+                        matched.add(n);
+                    });
+            // 原实现靠 Cypher ORDER BY size DESC LIMIT 3；改 Java 侧后语义保持一致
+            return matched.stream()
+                    .sorted((a, b) -> Integer.compare(b.length(), a.length()))
+                    .limit(3)
+                    .toList();
         } catch (Exception e) {
             log.warn("问题文本回查实体失败: {}", e.getMessage());
             return List.of();

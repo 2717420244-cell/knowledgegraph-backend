@@ -45,6 +45,59 @@ public class EntityNormalizer {
     private static final Map<String, String> ALIASES = buildAliases();
 
     /**
+     * 反向索引：规范名 → 该组全部写法（比较键形式）。
+     * F-11 查询侧展开用：给定任意一个别名，能拿到同组的其他写法。
+     */
+    private static final Map<String, Set<String>> ALIAS_GROUPS = buildAliasGroups();
+
+    private static Map<String, Set<String>> buildAliasGroups() {
+        Map<String, Set<String>> groups = new HashMap<>();
+        for (Map.Entry<String, String> entry : ALIASES.entrySet()) {
+            groups.computeIfAbsent(entry.getValue(), k -> new LinkedHashSet<>()).add(entry.getKey());
+        }
+        return groups;
+    }
+
+    /**
+     * F-11：把一个写法展开成同组的全部写法（比较键形式：小写、去标点空格）。
+     *
+     * <p>入图时词典已经把「LLM」归一成「大语言模型」，但用户问题里出现的还是别名，
+     * 检索侧等值匹配就召不回。查询前用这个方法把别名展开成候选集，再与图里
+     * 实际存在的节点名求交集——词典只负责「哪些写法算同一个东西」，
+     * 图里有没有这个节点以数据库为准，不拿词典当事实。
+     *
+     * <p>未命中词典时返回空集，调用方自行决定是否保留原写法。
+     */
+    public static Set<String> expandAliases(String name) {
+        if (name == null || name.isBlank()) {
+            return Set.of();
+        }
+        String raw = comparisonKey(name);
+        if (raw.isEmpty()) {
+            return Set.of();
+        }
+        String canonical = ALIASES.get(raw);
+        if (canonical == null) {
+            String trimmed = stripTrailingNoise(raw);
+            if (!trimmed.equals(raw)) {
+                canonical = ALIASES.get(trimmed);
+            }
+        }
+        if (canonical == null) {
+            return Set.of();
+        }
+        Set<String> forms = ALIAS_GROUPS.get(canonical);
+        return forms == null ? Set.of() : new LinkedHashSet<>(forms);
+    }
+
+    /**
+     * 比较键：清洗后小写、只留字母数字汉字。词典查找与查询侧匹配共用同一把尺子。
+     */
+    public static String comparisonKey(String name) {
+        return rawKey(clean(name));
+    }
+
+    /**
      * 归一化入口：返回新的结果对象，不改入参（调用方可能还要拿原始数量做对比日志）。
      */
     public ExtractionResult normalize(ExtractionResult result) {
@@ -142,8 +195,9 @@ public class EntityNormalizer {
 
     /**
      * 规范化写法：去掉 Markdown 强调符与首尾空白、全角转半角、折叠内部空白。
+     * 静态：查询侧（F-11 别名展开）与入图侧共用，不依赖实例状态。
      */
-    public String clean(String name) {
+    public static String clean(String name) {
         if (name == null) {
             return "";
         }
@@ -194,12 +248,13 @@ public class EntityNormalizer {
         alias(map, "Embedding", "embedding", "embeddings", "嵌入", "文本嵌入", "向量嵌入");
         // 微调
         alias(map, "微调", "微调", "fine-tuning", "fine tuning", "finetuning");
-        // 知识图谱
-        alias(map, "知识图谱", "kg", "knowledge graph", "knowledge graphs");
+        // 知识图谱（F-11：规范名自己也必须占一个键——漏掉它时「知识图谱」落在 k: 组、
+        // 「KG」落在 c: 组，入图侧两者从不合并；向量数据库/向量检索同病，一并补上）
+        alias(map, "知识图谱", "知识图谱", "kg", "knowledge graph", "knowledge graphs");
         // 向量数据库
-        alias(map, "向量数据库", "vector database", "vector db");
+        alias(map, "向量数据库", "向量数据库", "vector database", "vector db");
         // 向量检索
-        alias(map, "向量检索", "向量搜索", "语义检索", "vector search", "semantic search");
+        alias(map, "向量检索", "向量检索", "向量搜索", "语义检索", "vector search", "semantic search");
         // 幻觉
         alias(map, "幻觉", "hallucination", "hallucinations");
         // 提示词
