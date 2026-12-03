@@ -28,8 +28,8 @@ public class ChatResponse {
     private List<String> hitEntities = new ArrayList<>();
 
     /**
-     * 本次回答是否有图谱依据。
-     * false = 图谱里一条相关关系/笔记都没检索到，答案是不经 LLM 的固定话术，
+     * 本次回答是否有依据（图谱关系路径，或语义召回的相似度超过阈值）。
+     * false = 两条通路都没找到可用材料，答案是不经 LLM 的固定话术，
      * 前端据此隐藏「命中实体 / 引用来源」区，避免"看起来有溯源、其实是模型自由发挥"。
      */
     @JsonProperty("hasEvidence")
@@ -47,4 +47,16 @@ public class ChatResponse {
      * 新会话由后端创建后通过这里回传，前端据此把「新对话」标记为已有会话。
      */
     private Long conversationId;
+
+    /**
+     * 向量语义召回命中的片段数（0 表示这条通路没参与）。
+     *
+     * <p>之所以要单独回传：图谱靠实体名精确匹配，问「RAG」而图里存的是「检索增强生成」时
+     * 图谱召不回，只有语义召回能兜住。把数量暴露出来，用户和评测都能看见
+     * 「这条答案是靠图谱答的，还是靠语义兜的」。</p>
+     */
+    private int vectorHitCount;
+
+    /** 语义召回的最高相似度，用于解释为什么判定为「有依据」或「无依据」 */
+    private double vectorTopScore;
 }

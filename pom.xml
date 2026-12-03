@@ -111,6 +111,17 @@
             <artifactId>langchain4j-open-ai</artifactId>
             <version>0.36.2</version>
         </dependency>
+        <!--
+          中文向量模型：bge-small-zh-v15（512 维）。
+          选它而不是开题里写的 BGE-M3，原因写在 EmbeddingService 的注释里：
+          这个依赖把 ONNX 模型和分词器直接打进 jar（52MB），启动即可用、不联网、不需要 GPU。
+          代价是维度低，但本项目的检索单元是 300 字左右的片段，够用。
+        -->
+        <dependency>
+            <groupId>dev.langchain4j</groupId>
+            <artifactId>langchain4j-embeddings-bge-small-zh-v15</artifactId>
+            <version>0.36.2</version>
+        </dependency>
     </dependencies>
 
     <build>

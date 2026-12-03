@@ -31,6 +31,7 @@ public class GraphRagService {
     private final Neo4jClient neo4jClient;
     private final ObjectMapper objectMapper;
     private final NoteMapper noteMapper;
+    private final ChunkIndex chunkIndex;
 
     /** 进 Prompt 的链路条数：8 条足够覆盖问题，30 条只会稀释注意力 */
     private static final int MAX_PROMPT_CHAINS = 8;
@@ -60,6 +61,44 @@ public class GraphRagService {
     private static final int HISTORY_ANSWER_MAX = 400;
     /** 上文里每个问题保留多少字 */
     private static final int HISTORY_QUESTION_MAX = 120;
+
+    /** 语义召回取几段原文并入来源 */
+    private static final int VECTOR_TOP_K = 5;
+    /**
+     * 语义召回的「够相关」下限，单位是余弦。
+     *
+     * <p>0.45 是在 24 条人工标注问题上量出来的（12 条库内 / 12 条库外）：
+     * 库内问题最高分 0.47—0.70（中位 0.64），库外 0.24—0.64（中位 0.39）。
+     * 两侧在 0.45—0.50 之间重叠，所以**分数只做初筛**，真正的判据是下面的词面重合 ——
+     * 库外最高分 0.64 的那个问题（"Kubernetes 的 Pod 和 Deployment 有什么区别"）
+     * 与片段没有任何共同实词，被词面这一道拦下。</p>
+     */
+    private static final double VECTOR_MIN_SCORE = 0.45;
+
+    /**
+     * 通用二字词：它们在问题里表达「问什么」，不表达「问的是谁」。
+     *
+     * <p>第一版只用停用字过滤，结果「Kubernetes 的 Pod 和 Deployment 有什么区别」
+     * 因为和一篇文章里的「区别」二字重合被判成有据 —— 关键词是「区别」，不是主题。
+     * 这类词单独列出来，避免把问句模板当成主题。</p>
+     */
+    private static final Set<String> GENERIC_BIGRAMS = Set.of(
+            "区别", "不同", "关系", "联系", "影响", "作用", "好处", "优点", "缺点", "原理",
+            "原因", "方面", "内容", "问题", "方法", "步骤", "过程", "情况", "特点", "定义",
+            "概念", "比较", "对比", "优劣", "差异", "是什么", "有哪些", "怎么办", "为什么");
+
+    /**
+     * 停用字：含有这些字的二字组（"什么""怎么""的是"）在任何句子里都出现，
+     * 拿来判相关等于没判。
+     */
+    private static final Set<Character> STOP_CHARS = Set.of(
+            '的', '了', '是', '有', '在', '和', '与', '也', '就', '都', '而', '及', '或',
+            '什', '么', '怎', '为', '吗', '呢', '吧', '这', '那', '个', '些', '如', '何',
+            '我', '你', '他', '她', '它', '们', '会', '能', '可', '以', '要', '不', '很');
+
+
+    /** 来源总数上限：图谱来源 + 语义片段太多会把 Prompt 篇幅全吃掉 */
+    private static final int MAX_SOURCES = 8;
 
     /** 图谱无依据且没有上文时的固定话术：不调生成模型，避免无依据编造 */
     private static final String REFUSAL_ANSWER = "未在知识图谱中找到与问题相关的信息。"
@@ -159,31 +198,51 @@ public class GraphRagService {
         }
 
         // 4. 查来源笔记，并把命中实体在正文里定位成原文片段（轻量句级溯源）
-        response.setSources(findSources(nodeNames, userId));
+        //    包成 ArrayList：下面语义召回还要往里加来源，List.of() 是不可变的
+        response.setSources(new ArrayList<>(findSources(nodeNames, userId)));
         fillSnippets(response.getSources(), userId);
 
+        // 4.5 语义召回：图谱只认实体名，「文本里提到了、但抽取没连成边」的内容图谱召不回。
+        //     并联一条向量通路补这块，命中片段并入 sources。
+        //     注意过滤条件有两个：分数过阈值 + 与问题有词面重合。
+        //     只用分数不行 —— 实测 24 条标注问题上，「Kubernetes 的 Pod 和 Deployment 有什么区别」
+        //     对着一篇讲 Harness 的笔记拿到 0.69，比多数真相关问题还高：问句措辞的相似度
+        //     盖过了主题差异。词面重合这一道把「问法像」和「内容真的相关」分开，
+        //     代价是纯别名（问「智能体」图里存「Agent」）召不回 —— 那是别名词典要解决的事（F-11）。
+        List<ChunkIndex.Hit> vectorHits = chunkIndex.search(userId, question, VECTOR_TOP_K);
+        double vectorTopScore = vectorHits.isEmpty() ? 0d : vectorHits.get(0).score();
+        List<ChunkIndex.Hit> groundedHits = vectorHits.stream()
+                .filter(hit -> hit.score() >= VECTOR_MIN_SCORE)
+                .filter(hit -> sharesTerm(question, hit.text()))
+                .toList();
+        mergeVectorSources(response.getSources(), groundedHits);
+        response.setVectorHitCount(vectorHits.size());
+        response.setVectorTopScore(round3(vectorTopScore));
+
         // 5. 图谱里什么都没有
-        boolean hasGraphEvidence = !paths.isEmpty() || !response.getSources().isEmpty();
-        if (!hasGraphEvidence) {
-            response.setHasEvidence(false);
+        boolean hasGraphEvidence = !paths.isEmpty();
+        boolean hasVectorEvidence = !groundedHits.isEmpty();
+        boolean hasEvidence = hasGraphEvidence || hasVectorEvidence;
+        response.setHasEvidence(hasEvidence);
+        if (!hasEvidence) {
             // 5.1 没有上文：和以前一样直接明说，不调 LLM。
             //     图谱查不到还让模型答，答案全靠通用知识却仍带「引用来源」框，
             //     观感上像是有溯源的 —— 这是最危险的一种幻觉。
             if (turns.isEmpty()) {
                 response.setAnswer(REFUSAL_ANSWER);
-                log.info("图谱无命中且无上文，直接拒答: question={}", question);
+                log.info("图谱与语义都无命中，直接拒答: question={}, 语义最高分={}", question, vectorTopScore);
                 return new PreparedAnswer(response, null, false);
             }
             // 5.2 有上文：追问本就可能检索不到新实体（"那它的缺点呢"），
             //     继续生成，但 Prompt 里限定只能依据对话历史作答，并说明「依据来自上文」
-            log.info("图谱无命中，但有 {} 轮上文，改为依据上文作答: question={}", turns.size(), question);
+            log.info("图谱与语义都无命中，但有 {} 轮上文，改为依据上文作答: question={}", turns.size(), question);
         }
 
         // 6. 组装上下文（生成放到调用方：非流式一次性 generate，流式交给 StreamingChatLanguageModel）
-        String prompt = buildPrompt(question, chains, response.getSources(), turns, hasGraphEvidence);
-        log.info("检索完成: 实体={}, 链路={}, 关系={}, 来源={}, 上文={}, 图谱依据={}",
-                entities.size(), chains.size(), paths.size(), response.getSources().size(),
-                turns.size(), hasGraphEvidence);
+        String prompt = buildPrompt(question, chains, response.getSources(), turns, hasEvidence, hasGraphEvidence);
+        log.info("检索完成: 实体={}, 链路={}, 关系={}, 来源={}(语义片段={}), 上文={}, 依据={}/{}, 语义最高分={}",
+                entities.size(), chains.size(), paths.size(), response.getSources().size(), vectorHits.size(),
+                turns.size(), hasGraphEvidence, hasEvidence, response.getVectorTopScore());
         return new PreparedAnswer(response, prompt, true);
     }
 
@@ -533,6 +592,87 @@ public class GraphRagService {
         }
     }
 
+    /**
+     * 把语义召回的片段并入来源列表。
+     *
+     * <p>同一篇笔记如果图谱和向量都命中了，标成 {@code both} 并保留图谱那次的实体信息 ——
+     * 用户关心的是「这篇笔记相关」，而不是「它被哪条通路找到两次」。</p>
+     */
+    private void mergeVectorSources(List<SourceRef> sources, List<ChunkIndex.Hit> hits) {
+        if (hits == null || hits.isEmpty()) {
+            return;
+        }
+        Map<Long, SourceRef> byNote = new LinkedHashMap<>();
+        for (SourceRef source : sources) {
+            if (source.getNoteId() != null) {
+                byNote.put(source.getNoteId(), source);
+            }
+        }
+        for (ChunkIndex.Hit hit : hits) {
+            SourceRef existing = byNote.get(hit.noteId());
+            if (existing != null) {
+                existing.setFrom("both");
+                if (existing.getSnippet() == null || existing.getSnippet().isBlank()) {
+                    existing.setSnippet(hit.text());
+                    existing.setSnippetStart(hit.start());
+                }
+                existing.setScore(Math.max(existing.getScore(), round3(hit.score())));
+                continue;
+            }
+            if (sources.size() >= MAX_SOURCES) {
+                break;
+            }
+            SourceRef reference = new SourceRef();
+            reference.setNoteId(hit.noteId());
+            reference.setNoteTitle(hit.noteTitle());
+            reference.setFrom("vector");
+            reference.setSnippet(hit.text());
+            reference.setSnippetStart(hit.start());
+            reference.setScore(round3(hit.score()));
+            sources.add(reference);
+            byNote.put(hit.noteId(), reference);
+        }
+    }
+
+    private static double round3(double value) {
+        return Math.round(value * 1000) / 1000d;
+    }
+
+    /**
+     * 问题与片段有没有共同实词。
+     *
+     * <p>英文/数字按整词比（"vllm" 命中 "vLLM 与推理服务"），中文按二字组比并跳过停用字
+     * （"什么""怎么""的是"这类不构成实词）。命中的条件是「至少一个」，不做比例 ——
+     * 片段只有三百字，覆盖率门槛会把「只提到一个实词但正是答案」的片段误杀。</p>
+     */
+    private static boolean sharesTerm(String question, String text) {
+        if (question == null || text == null) {
+            return false;
+        }
+        String q = question.toLowerCase(Locale.ROOT);
+        String t = text.toLowerCase(Locale.ROOT);
+        for (String token : q.split("[^a-z0-9_.+-]+")) {
+            if (token.length() >= 2 && t.contains(token)) {
+                return true;
+            }
+        }
+        for (String segment : q.split("[^\\u4e00-\\u9fa5]+")) {
+            for (int i = 0; i + 2 <= segment.length(); i++) {
+                if (STOP_CHARS.contains(segment.charAt(i)) || STOP_CHARS.contains(segment.charAt(i + 1))) {
+                    continue;
+                }
+                String bigram = segment.substring(i, i + 2);
+                if (GENERIC_BIGRAMS.contains(bigram)) {
+                    continue;
+                }
+                if (t.contains(bigram)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private List<SourceRef> findSources(Set<String> nodeNames, Long userId) {
         if (nodeNames.isEmpty()) {
             return List.of();
@@ -565,7 +705,7 @@ public class GraphRagService {
     }
 
     private String buildPrompt(String question, List<GraphPath> chains, List<SourceRef> sources,
-                               List<ChatTurn> history, boolean hasGraphEvidence) {
+                               List<ChatTurn> history, boolean hasEvidence, boolean hasGraphEvidence) {
         StringBuilder sb = new StringBuilder();
         sb.append("你是一个知识图谱问答助手。请基于下面从知识图谱中检索到的信息回答用户的问题。\n\n");
 
@@ -582,8 +722,15 @@ public class GraphRagService {
         } else {
             int budget = MAX_SNIPPET_CHARS_IN_PROMPT;
             for (SourceRef s : sources) {
-                sb.append("- 《").append(s.getNoteTitle()).append("》（涉及：")
-                        .append(String.join("、", s.getRelatedEntities())).append("）\n");
+                // 语义召回的来源没有「相关实体」，硬拼会出现「（涉及：）」
+                boolean hasEntities = s.getRelatedEntities() != null && !s.getRelatedEntities().isEmpty();
+                sb.append("- 《").append(s.getNoteTitle()).append("》");
+                if (hasEntities) {
+                    sb.append("（涉及：").append(String.join("、", s.getRelatedEntities())).append("）");
+                } else if ("vector".equals(s.getFrom())) {
+                    sb.append("（语义召回）");
+                }
+                sb.append('\n');
                 String snippet = s.getSnippet();
                 if (snippet == null || snippet.isBlank() || budget <= 0) {
                     continue;
@@ -607,9 +754,17 @@ public class GraphRagService {
         List<String> rules = new ArrayList<>();
         rules.add("优先使用上面图谱中的关系链路和笔记原文作答");
         rules.add("图谱信息不足时，可以结合你的知识补充，但要明确说明\"以下内容来自通用知识\"");
-        if (!history.isEmpty() && !hasGraphEvidence) {
+        if (!hasEvidence && !history.isEmpty()) {
             rules.add("本轮没有检索到图谱依据：只能依据【对话历史】作答，"
                     + "开头注明\"依据来自上文\"，不要编造图谱中不存在的事实");
+        } else if (!hasGraphEvidence) {
+            // 只有语义召回的原文、没有关系链路：明确告诉模型「别推断关系」，
+            // 否则它会从两段原文里"顺出来"一条图里根本不存在的关系（正是 F-08 那类问题）
+            rules.add("本轮没有检索到图谱关系链路，只有原文片段：只依据原文回答，"
+                    + "不要推断片段之外的实体关系");
+            if (!history.isEmpty()) {
+                rules.add("用户的问题可能依赖【对话历史】里的指代（如\"它\"\"这个\"），先结合上文理解再作答");
+            }
         } else if (!history.isEmpty()) {
             rules.add("用户的问题可能依赖【对话历史】里的指代（如\"它\"\"这个\"），先结合上文理解再作答");
         }

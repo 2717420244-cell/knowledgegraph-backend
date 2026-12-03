@@ -11,6 +11,7 @@ import com.pkq.knowledgegraph.model.entity.Note;
 import com.pkq.knowledgegraph.model.vo.NoteVO;
 import com.pkq.knowledgegraph.service.NoteService;
 import com.pkq.knowledgegraph.service.Neo4jGraphService;
+import com.pkq.knowledgegraph.service.ChunkIndex;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -27,6 +28,7 @@ public class NoteServiceImpl implements NoteService {
 
     private final NoteMapper noteMapper;
     private final Neo4jGraphService neo4jGraphService;
+    private final ChunkIndex chunkIndex;
 
     // ==================== 创建 ====================
 
@@ -82,6 +84,9 @@ public class NoteServiceImpl implements NoteService {
                 // 清图失败则 MySQL 未动、可重试；MySQL 失败则图已清、重解析即可恢复，无不可逆损失。
                 neo4jGraphService.clearNoteGraph(noteId, userId);
                 note.setStatus("draft");
+                // 向量索引与图谱同源：正文变了，旧片段就是「过期但看起来有效」的数据，
+                // 留着会让语义召回答出改之前的原文（与 F-09 是同一类问题）
+                chunkIndex.invalidate(userId);
                 log.info("正文变更，笔记图谱已失效, id={}", noteId);
             } else if (titleChanged) {
                 // 只改标题：关系仍然有效，只同步图谱里的 Document 标题，不触发重解析、不花 LLM。
@@ -120,6 +125,7 @@ public class NoteServiceImpl implements NoteService {
 
         neo4jGraphService.deleteNoteGraph(noteId, userId);   // 先清图谱（Document+CONTAINS+孤儿实体）
         noteMapper.deleteById(noteId);
+        chunkIndex.invalidate(userId);   // 向量索引里也留着这篇笔记的片段，一起作废
         log.info("笔记删除成功（含图谱级联清理）, id={}", noteId);
     }
 
@@ -199,6 +205,8 @@ public class NoteServiceImpl implements NoteService {
         Note note = getOwnNote(noteId, userId);   // 复用权限校验
         note.setStatus("parsed");
         noteMapper.updateById(note);
+        // 只有 parsed 的笔记进向量索引，所以解析完成是「该重建」的信号
+        chunkIndex.rebuildAsync(userId);
         log.info("笔记状态更新为已解析, id={}", noteId);
     }
 

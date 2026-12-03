@@ -27,8 +27,20 @@ public class SourceRef {
     private List<String> matchedEntities = new java.util.ArrayList<>();
 
     /**
-     * 匹配度 = 片段命中实体数 ÷ 本篇相关实体数，0~1。
-     * 注意这不是向量余弦相似度——本系统没有向量检索，这里的分数是实体覆盖率，可解释、可复现。
+     * 这条来源是怎么被找到的，决定 score 的含义：
+     * <ul>
+     *   <li>{@code graph} —— 图谱路径经过的实体出现在这篇笔记里，score = 片段命中实体数 ÷ 本篇相关实体数（实体覆盖率）</li>
+     *   <li>{@code vector} —— 向量语义召回，score = 片段与问题的余弦相似度</li>
+     *   <li>{@code both} —— 两条通路都命中了这篇笔记，score 取较大的那个</li>
+     * </ul>
+     * 前端据此在来源上标注「语义」，避免用户把语义召回误读成图谱证据。
+     */
+    private String from = "graph";
+
+    /**
+     * 匹配度，0~1。
+     * 两种来源口径不同（实体覆盖率 / 余弦相似度），各自可解释、可复现，
+     * 但**不能跨来源直接比较**——所以在同一个响应里两者只用于展示，不参与统一排序。
      */
     private double score;
 }

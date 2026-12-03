@@ -5,12 +5,14 @@ import com.pkq.knowledgegraph.exception.BusinessException;
 import com.pkq.knowledgegraph.model.dto.ChatRequest;
 import com.pkq.knowledgegraph.model.dto.RenameConversationRequest;
 import com.pkq.knowledgegraph.model.vo.ChatHistoryVO;
+import com.pkq.knowledgegraph.model.vo.BaselineAnswerVO;
 import com.pkq.knowledgegraph.model.vo.ChatResponse;
 import com.pkq.knowledgegraph.model.vo.ChatTurn;
 import com.pkq.knowledgegraph.model.vo.ConversationVO;
 import com.pkq.knowledgegraph.model.vo.Result;
 import com.pkq.knowledgegraph.security.UserPrincipal;
 import com.pkq.knowledgegraph.service.AnswerStreamSink;
+import com.pkq.knowledgegraph.service.BaselineRagService;
 import com.pkq.knowledgegraph.service.ChatHistoryService;
 import com.pkq.knowledgegraph.service.GraphRagService;
 import com.pkq.knowledgegraph.service.RateLimitService;
@@ -40,6 +42,7 @@ public class ChatController {
     private final ChatHistoryService chatHistoryService;
     private final RateLimitService rateLimitService;
     private final ObjectMapper objectMapper;
+    private final BaselineRagService baselineRagService;
 
     /** 问答的流式输出专用线程池；按名字注入，避免和 Spring Boot 的 applicationTaskExecutor 撞类型 */
     @Resource(name = "chatStreamExecutor")
@@ -86,6 +89,22 @@ public class ChatController {
         }
         response.setConversationId(conversationId);
         return Result.ok(response);
+    }
+
+    /**
+     * 朴素文本 RAG 基线（对照组 B2），只服务于实验，不是产品功能。
+     * POST /api/chat/baseline  Body: {"question": "…"}
+     *
+     * <p>与 /api/chat 的差别只有一个：不经过知识图谱，只做「切块 + 向量召回 + 生成」。
+     * 60 题对比实验把同一个问题分别打给 /api/chat（B3）和这里（B2），
+     * 两者的差异才能归因到「有没有结构」上。不写历史、不做多轮，保持朴素才公平。</p>
+     */
+    @PostMapping("/baseline")
+    public Result<BaselineAnswerVO> baseline(@Valid @RequestBody ChatRequest request) {
+        Long userId = getCurrentUserId();
+        // 同样是一次大模型调用，共用问答的限流额度
+        rateLimitService.check("chat", userId, RateLimitService.CHAT_PER_MINUTE);
+        return Result.ok(baselineRagService.answer(userId, request.getQuestion()));
     }
 
     /**
