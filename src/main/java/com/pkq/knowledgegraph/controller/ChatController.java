@@ -92,19 +92,21 @@ public class ChatController {
     }
 
     /**
-     * 朴素文本 RAG 基线（对照组 B2），只服务于实验，不是产品功能。
-     * POST /api/chat/baseline  Body: {"question": "…"}
+     * 朴素文本 RAG 基线（对照组 B2）与裸模型基线（对照组 B1），只服务于实验，不是产品功能。
+     * POST /api/chat/baseline?mode=vector|llm  Body: {"question": "…"}
      *
-     * <p>与 /api/chat 的差别只有一个：不经过知识图谱，只做「切块 + 向量召回 + 生成」。
-     * 60 题对比实验把同一个问题分别打给 /api/chat（B3）和这里（B2），
-     * 两者的差异才能归因到「有没有结构」上。不写历史、不做多轮，保持朴素才公平。</p>
+     * <p>B2 与 /api/chat（B3）的差别只有一个：不经过知识图谱，只做「切块 + 向量召回 + 生成」；
+     * B1（mode=llm）连笔记也不给，代表"直接问大模型"。三组的分差才能分别归因到
+     * 「有没有你的笔记」和「笔记有没有被结构组织」上。不写历史、不做多轮，保持朴素才公平。</p>
      */
     @PostMapping("/baseline")
-    public Result<BaselineAnswerVO> baseline(@Valid @RequestBody ChatRequest request) {
+    public Result<BaselineAnswerVO> baseline(@Valid @RequestBody ChatRequest request,
+                                             @RequestParam(name = "mode", defaultValue = BaselineRagService.MODE_VECTOR)
+                                             String mode) {
         Long userId = getCurrentUserId();
         // 同样是一次大模型调用，共用问答的限流额度
         rateLimitService.check("chat", userId, RateLimitService.CHAT_PER_MINUTE);
-        return Result.ok(baselineRagService.answer(userId, request.getQuestion()));
+        return Result.ok(baselineRagService.answer(userId, request.getQuestion(), mode));
     }
 
     /**

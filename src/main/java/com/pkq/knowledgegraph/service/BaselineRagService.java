@@ -24,6 +24,11 @@ import java.util.List;
 public class BaselineRagService {
 
     /** 对照组也取 5 段：与主链路进 Prompt 的 8 条链路 + 2 段原文量级相当，避免"对照组信息更少"的不公平 */
+    /** B2：切块 + 向量召回 + 生成 */
+    public static final String MODE_VECTOR = "vector";
+    /** B1：裸模型，不检索任何笔记 */
+    public static final String MODE_LLM = "llm";
+
     private static final int TOP_K = 5;
     private static final int MAX_CHARS_IN_PROMPT = 1200;
     private static final String NO_HIT_ANSWER = "没有在笔记中找到与问题相关的内容。";
@@ -32,10 +37,27 @@ public class BaselineRagService {
     private final ChatLanguageModel chatLanguageModel;
 
     public BaselineAnswerVO answer(Long userId, String question) {
+        return answer(userId, question, MODE_VECTOR);
+    }
+
+    /**
+     * @param mode {@link #MODE_VECTOR} 朴素文本 RAG（B2）或 {@link #MODE_LLM} 裸模型（B1）。
+     *             两种模式共用同一段「回答要求」，只差在有没有笔记片段——
+     *             这样三组对比里「文本 RAG 优于裸模型」的部分才是模型外的因素。
+     */
+    public BaselineAnswerVO answer(Long userId, String question, String mode) {
+        if (MODE_LLM.equals(mode)) {
+            BaselineAnswerVO vo = new BaselineAnswerVO();
+            vo.setMode(MODE_LLM);
+            vo.setHitCount(0);
+            log.info("基线 B1 裸模型作答: 问题长度={}", question.length());
+            vo.setAnswer(chatLanguageModel.generate(buildLlmOnlyPrompt(question)));
+            return vo;
+        }
         List<ChunkIndex.Hit> hits = chunkIndex.search(userId, question, TOP_K);
 
         BaselineAnswerVO vo = new BaselineAnswerVO();
-        vo.setMode("vector");
+        vo.setMode(MODE_VECTOR);
         vo.setHitCount(hits.size());
         for (ChunkIndex.Hit hit : hits) {
             BaselineAnswerVO.Hit item = new BaselineAnswerVO.Hit();
@@ -53,6 +75,17 @@ public class BaselineRagService {
         log.info("基线检索完成: 片段={}, 最高分={}", hits.size(), vo.getHits().get(0).getScore());
         vo.setAnswer(chatLanguageModel.generate(buildPrompt(question, hits)));
         return vo;
+    }
+
+    private String buildLlmOnlyPrompt(String question) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("你是问答助手。请直接回答用户的问题，不要引用笔记、文档或任何外部材料。\n\n");
+        sb.append("【用户问题】\n").append(question).append("\n\n");
+        sb.append("【回答要求】\n");
+        sb.append("1. 用你自己的知识回答\n");
+        sb.append("2. 不确定的地方直接说明，不要编造\n");
+        sb.append("3. 回答控制在 300 字以内，条理清晰\n");
+        return sb.toString();
     }
 
     private String buildPrompt(String question, List<ChunkIndex.Hit> hits) {
