@@ -162,6 +162,7 @@ public class ChatController {
                 payload.put("sources", response.getSources());
                 payload.put("hitEntities", response.getHitEntities());
                 payload.put("hasEvidence", response.isHasEvidence());
+                payload.put("evidenceLevel", response.getEvidenceLevel());
                 payload.put("usedHistory", response.isUsedHistory());
                 push(emitter, "meta", payload);
             }

@@ -28,6 +28,12 @@ public class EvidenceSnapshot {
 
     private boolean hasEvidence = true;
 
+    /**
+     * 依据强度（F-12）：STRONG / WEAK / NONE。
+     * 旧快照没有这个字段，Jackson 反序列化后为 null，前端按 hasEvidence 兜底显示。
+     */
+    private String evidenceLevel;
+
     public static EvidenceSnapshot from(ChatResponse response) {
         EvidenceSnapshot snapshot = new EvidenceSnapshot();
         snapshot.setPaths(response.getPaths() == null ? new ArrayList<>() : response.getPaths());
@@ -35,6 +41,7 @@ public class EvidenceSnapshot {
         snapshot.setSources(response.getSources() == null ? new ArrayList<>() : response.getSources());
         snapshot.setHitEntities(response.getHitEntities() == null ? new ArrayList<>() : response.getHitEntities());
         snapshot.setHasEvidence(response.isHasEvidence());
+        snapshot.setEvidenceLevel(response.getEvidenceLevel());
         return snapshot;
     }
 }

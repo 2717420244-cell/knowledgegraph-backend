@@ -33,6 +33,9 @@ public class ChatHistoryVO {
 
     private boolean hasEvidence = true;
 
+    /** 依据强度（F-12）：STRONG / WEAK / NONE；旧数据为 null，前端按 hasEvidence 兜底 */
+    private String evidenceLevel;
+
     /** 本次问答耗时（毫秒），即查询日志里的耗时 */
     private Integer latencyMs;
 

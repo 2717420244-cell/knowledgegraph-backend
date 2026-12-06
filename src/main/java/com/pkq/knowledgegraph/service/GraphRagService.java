@@ -221,11 +221,15 @@ public class GraphRagService {
         response.setVectorHitCount(vectorHits.size());
         response.setVectorTopScore(round3(vectorTopScore));
 
-        // 5. 图谱里什么都没有
+        // 5. 依据强度判定（F-12）：图谱有链路只代表「图里有这条边」，不代表「边和问题相关」——
+        //    问「红烧肉收汁的温度」也会撞上真实概念「温度」拿到十几条链路。
+        //    强依据 = 链路与向量语义互相印证；只有一条腿 = 弱依据（照常作答，但如实降级标识）
         boolean hasGraphEvidence = !paths.isEmpty();
         boolean hasVectorEvidence = !groundedHits.isEmpty();
-        boolean hasEvidence = hasGraphEvidence || hasVectorEvidence;
+        String evidenceLevel = EvidenceGate.level(hasGraphEvidence, hasVectorEvidence, vectorTopScore);
+        boolean hasEvidence = !EvidenceGate.NONE.equals(evidenceLevel);
         response.setHasEvidence(hasEvidence);
+        response.setEvidenceLevel(evidenceLevel);
         if (!hasEvidence) {
             // 5.1 没有上文：和以前一样直接明说，不调 LLM。
             //     图谱查不到还让模型答，答案全靠通用知识却仍带「引用来源」框，
@@ -241,10 +245,11 @@ public class GraphRagService {
         }
 
         // 6. 组装上下文（生成放到调用方：非流式一次性 generate，流式交给 StreamingChatLanguageModel）
-        String prompt = buildPrompt(question, chains, response.getSources(), turns, hasEvidence, hasGraphEvidence);
-        log.info("检索完成: 实体={}, 链路={}, 关系={}, 来源={}(语义片段={}), 上文={}, 依据={}/{}, 语义最高分={}",
+        String prompt = buildPrompt(question, chains, response.getSources(), turns,
+                hasEvidence, hasGraphEvidence, evidenceLevel);
+        log.info("检索完成: 实体={}, 链路={}, 关系={}, 来源={}(语义片段={}), 上文={}, 依据={}({}/{}), 语义最高分={}",
                 entities.size(), chains.size(), paths.size(), response.getSources().size(), vectorHits.size(),
-                turns.size(), hasGraphEvidence, hasEvidence, response.getVectorTopScore());
+                turns.size(), evidenceLevel, hasGraphEvidence, hasEvidence, response.getVectorTopScore());
         return new PreparedAnswer(response, prompt, true);
     }
 
@@ -790,7 +795,8 @@ public class GraphRagService {
     }
 
     private String buildPrompt(String question, List<GraphPath> chains, List<SourceRef> sources,
-                               List<ChatTurn> history, boolean hasEvidence, boolean hasGraphEvidence) {
+                               List<ChatTurn> history, boolean hasEvidence, boolean hasGraphEvidence,
+                               String evidenceLevel) {
         StringBuilder sb = new StringBuilder();
         sb.append("你是一个知识图谱问答助手。请基于下面从知识图谱中检索到的信息回答用户的问题。\n\n");
 
@@ -839,6 +845,14 @@ public class GraphRagService {
         List<String> rules = new ArrayList<>();
         rules.add("优先使用上面图谱中的关系链路和笔记原文作答");
         rules.add("图谱信息不足时，可以结合你的知识补充，但要明确说明\"以下内容来自通用知识\"");
+        if (EvidenceGate.WEAK.equals(evidenceLevel)) {
+            // F-12：弱依据 = 检索到的材料与问题的相关性没有得到两条通路互相印证。
+            // 实测这种情况下模型往往能自己识破（「笔记里没有谈红烧肉的内容」），
+            // 但必须显式要求它先核对主题，否则它可能顺着蹭词链路硬答
+            rules.add("注意：检索到的材料可能只是与问题个别词语重合（如问题里的普通词恰好是图谱概念名），"
+                    + "先判断材料主题与问题是否真的相关；不相关就在回答开头明确说明"
+                    + "\"图谱与笔记中没有与问题主题相关的内容\"，再视情况用通用知识回答");
+        }
         if (!hasEvidence && !history.isEmpty()) {
             rules.add("本轮没有检索到图谱依据：只能依据【对话历史】作答，"
                     + "开头注明\"依据来自上文\"，不要编造图谱中不存在的事实");

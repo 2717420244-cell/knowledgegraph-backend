@@ -304,6 +304,7 @@ public class ChatHistoryService {
             vo.setSources(snapshot.getSources());
             vo.setHitEntities(snapshot.getHitEntities());
             vo.setHasEvidence(snapshot.isHasEvidence());
+            vo.setEvidenceLevel(snapshot.getEvidenceLevel());
         }
         return vo;
     }

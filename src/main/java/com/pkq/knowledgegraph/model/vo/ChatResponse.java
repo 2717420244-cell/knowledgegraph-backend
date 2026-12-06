@@ -59,4 +59,15 @@ public class ChatResponse {
 
     /** 语义召回的最高相似度，用于解释为什么判定为「有依据」或「无依据」 */
     private double vectorTopScore;
+
+    /**
+     * 依据强度（F-12）：STRONG / WEAK / NONE，由 {@code EvidenceGate} 判定。
+     *
+     * <p>hasEvidence 只回答「有没有材料」，不回答「材料跟问题搭不搭界」：
+     * 问「红烧肉收汁的温度」也会撞上图谱里的「温度」拿到十几条真链路。
+     * WEAK = 图谱链路与向量语义没有互相印证（链路是真的但主题可能无关，
+     * 或只有词面重合的片段）。前端据此把溯源区降级为「弱依据」样式 ——
+     * 依据如实展示，但不冒充强证据。NONE 与 hasEvidence=false 等价（拒答或依据上文）。</p>
+     */
+    private String evidenceLevel = "NONE";
 }
