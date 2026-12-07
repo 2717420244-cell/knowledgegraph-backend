@@ -184,10 +184,11 @@ public class GraphRagService {
         // 2. 图谱检索：先两跳，链路太少时补三跳；再按命中实体/关系强度/枢纽/跳数打分排序。
         //    排序是必须的：Cypher 返回顺序取决于实体抽取顺序，枢纽实体会把真正相关的链路挤到后面
         // F-11：命中实体先经别名词典展开再检索——问「LLM」也能从「大语言模型」出发建链路
+        // F-13：把原始问句也交给打分器——「谁依赖 X」类反向问法识别后，入边链路排前面
         List<String> queryEntities = expandQueryEntities(entities, userId);
         Map<String, Integer> degrees = loadDegrees(userId);
         List<GraphPath> candidates = collectChains(queryEntities, userId);
-        List<GraphPath> chains = PathScorer.rank(candidates, queryEntities, degrees, MAX_RESPONSE_CHAINS);
+        List<GraphPath> chains = PathScorer.rank(candidates, queryEntities, degrees, MAX_RESPONSE_CHAINS, question);
         List<RelationPath> paths = flattenEdges(chains);
         response.setChains(chains);
         response.setPaths(paths);

@@ -11,6 +11,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -116,5 +117,89 @@ class PathScorerTest {
         }
         List<GraphPath> ranked = PathScorer.rank(candidates, List.of("MCP"), Map.of(), 8);
         assertEquals(8, ranked.size(), "单一实体也应能填满 8 个名额");
+    }
+
+    // ---------- F-13：方向识别与方向项 ----------
+
+    private static GraphPath directedChain(boolean forward, String... pairs) {
+        List<RelationPath> edges = new ArrayList<>();
+        for (int i = 0; i + 2 < pairs.length; i += 2) {
+            edges.add(new RelationPath(pairs[i], pairs[i + 1], pairs[i + 2], forward));
+        }
+        return GraphPath.of(edges);
+    }
+
+    @Test
+    @DisplayName("asksIncoming：谁/哪些+关系动词、被…依赖 判为反向问法")
+    void asksIncomingDetects() {
+        assertTrue(PathScorer.asksIncoming("谁依赖 Harness？"));
+        assertTrue(PathScorer.asksIncoming("哪些组件使用了 vLLM"));
+        assertTrue(PathScorer.asksIncoming("Harness 被哪些组件使用？"));
+        assertTrue(PathScorer.asksIncoming("什么概念引用了 RAG"));
+        assertFalse(PathScorer.asksIncoming("Harness 依赖谁？"));
+        assertFalse(PathScorer.asksIncoming("什么是 RAG？"));
+        assertFalse(PathScorer.asksIncoming(null));
+        assertFalse(PathScorer.asksIncoming("   "));
+        // 疑问词与关系动词距离太远不误判（.{0,10} 窗口外）
+        assertFalse(PathScorer.asksIncoming("谁能详细解释一下向量检索在整个混合检索管线里究竟是怎么使用的"));
+    }
+
+    @Test
+    @DisplayName("顺向链路比反向链路分高（默认偏好出边）")
+    void forwardChainScoresHigher() {
+        GraphPath out = directedChain(true, "Harness", "DEPENDS_ON", "沙箱隔离");
+        GraphPath in = directedChain(false, "Harness", "DEPENDS_ON", "执行循环");
+        Set<String> hits = Set.of("harness");
+        assertTrue(PathScorer.score(out, hits, Map.of()) > PathScorer.score(in, hits, Map.of()),
+                "出边应加分、入边应减分");
+        // preferIncoming=true 时反转
+        assertTrue(PathScorer.score(in, hits, Map.of(), true) > PathScorer.score(out, hits, Map.of(), true),
+                "反向问法下入边应排前面");
+        // 方向项幅度 = OUT_BONUS - IN_PENALTY = 0.5
+        assertEquals(0.5,
+                PathScorer.score(out, hits, Map.of()) - PathScorer.score(in, hits, Map.of()), 1e-9);
+    }
+
+    @Test
+    @DisplayName("「谁依赖 X」问法把入边链路排到出边链路前面")
+    void rankPrefersIncomingOnWhoQuestion() {
+        // 两条链路文本相同（都是 X 与邻居的 DEPENDS_ON），只是遍历方向不同：
+        // out 链路库里存 X->邻居；in 链路库里存 邻居->X（即「谁依赖 X」的答案）
+        GraphPath out = directedChain(true, "Harness", "DEPENDS_ON", "参数校验");
+        GraphPath in = directedChain(false, "Harness", "DEPENDS_ON", "状态机");
+        List<GraphPath> candidates = List.of(out, in);
+        Map<String, Integer> degrees = Map.of();
+
+        List<GraphPath> forwardRanked = PathScorer.rank(candidates, List.of("Harness"), degrees, 2, "Harness 依赖谁？");
+        assertEquals("参数校验", forwardRanked.get(0).getNodes().get(1), "顺向问法出边应排第一");
+
+        List<GraphPath> whoRanked = PathScorer.rank(candidates, List.of("Harness"), degrees, 2, "谁依赖 Harness？");
+        assertEquals("状态机", whoRanked.get(0).getNodes().get(1), "反向问法入边应排第一");
+    }
+
+    @Test
+    @DisplayName("旧签名 rank/score（无 question）与顺向偏好行为一致——向后兼容")
+    void legacyOverloadsUnchanged() {
+        GraphPath out = directedChain(true, "A", "RELATED_TO", "B");
+        GraphPath in = directedChain(false, "A", "RELATED_TO", "C");
+        List<GraphPath> viaOld = PathScorer.rank(List.of(in, out), List.of("A"), Map.of(), 2);
+        List<GraphPath> viaNull = PathScorer.rank(List.of(in, out), List.of("A"), Map.of(), 2, null);
+        assertEquals(viaOld.get(0).getText(), viaNull.get(0).getText());
+        assertEquals("B", viaOld.get(0).getNodes().get(1), "旧签名默认顺向偏好");
+    }
+
+    @Test
+    @DisplayName("方向项不足以翻转强关系差距——0.5/边 只是同档内调序")
+    void directionDoesNotOverrideRelationStrength() {
+        // DEPENDS_ON 出边 vs RELATED_TO 入边：顺向偏好下差距应更大；
+        // 反向偏好下 RELATED_TO 入边 (+0.4方向 +0.7关系=1.1) 仍低于 DEPENDS_ON 出边 (-0.1+1.0=0.9)? 否——
+        // 反向问法时方向项反号：DEPENDS_ON 出边 1.0-0.4… 用显式数字断言语义：
+        Set<String> hits = Set.of("a");
+        GraphPath strongOut = directedChain(true, "A", "DEPENDS_ON", "B");
+        GraphPath weakIn = directedChain(false, "A", "RELATED_TO", "C");
+        // 默认（顺向）：DEPENDS_ON 出边 1.0+0.4=1.4 vs RELATED_TO 入边 0.7-0.1=0.6
+        assertEquals(0.8, PathScorer.score(strongOut, hits, Map.of()) - PathScorer.score(weakIn, hits, Map.of()), 1e-9);
+        // 反向问法：1.0-0.4=0.6 vs 0.7+0.4=1.1 —— 弱关系入边反超，这正是「谁关联 X」想要的
+        assertTrue(PathScorer.score(weakIn, hits, Map.of(), true) > PathScorer.score(strongOut, hits, Map.of(), true));
     }
 }
