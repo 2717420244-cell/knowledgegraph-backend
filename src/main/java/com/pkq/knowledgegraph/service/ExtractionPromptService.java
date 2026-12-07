@@ -48,11 +48,12 @@ public class ExtractionPromptService {
             1. type 只能是 Concept、Person、Event 之一，绝大多数情况用 Concept。
                （不要输出 Document —— 笔记本身由系统维护，不是知识点。）
             2. relation 只能是 DEPENDS_ON、RELATED_TO、IS_A、USED_IN、CREATED_BY 之一。
-               - DEPENDS_ON：依赖关系，A 依赖 B
-               - RELATED_TO：相关关系，A 与 B 有关联
-               - IS_A：上下位关系，A 是 B 的一种
-               - USED_IN：A 被应用在 B 中
-               - CREATED_BY：A 由 B 提出/创建
+               方向按「source -[relation]-> target 读作一句话」来选，不确定时用 RELATED_TO：
+               - DEPENDS_ON：A 的运行需要 B。例：RAG -[DEPENDS_ON]-> 向量检索
+               - IS_A：A 是 B 的一种/子类。例：LoRA -[IS_A]-> 参数高效微调
+               - USED_IN：A 这个技术/组件被用在 B 这个系统或场景里（A 是零件，B 是整体）。例：重排 -[USED_IN]-> RAG
+               - CREATED_BY：A 由 B 提出/创建，B 通常是人物或机构。例：Transformer -[CREATED_BY]-> Ashish Vaswani
+               - RELATED_TO：泛关联兜底，仅当上面四种都不贴切时使用
             3. 实体名要简洁规范，2 到 10 个字，不要带解释性后缀。
             4. 只抽取文本中明确提到的内容，严禁脑补文本中不存在的知识。
             5. 抽取 5 到 15 个实体、5 到 20 条关系。
