@@ -368,6 +368,13 @@ public class ReviewService {
                 .thenComparing(Comparator.comparingInt(ReviewConceptStat::getTotal).reversed()));
         vo.setWeakConcepts(weak.stream().limit(MAX_WEAK_CONCEPTS).toList());
 
+        // 全部已测概念：图谱页按掌握度给节点着色用（顺序与 weak 一致，方便前端直接取首条做「下一步练哪」）
+        vo.setTestedConcepts(byConcept.values().stream()
+                .map(ReviewService::toConceptStat)
+                .sorted(Comparator.comparingDouble(ReviewConceptStat::getRate)
+                        .thenComparing(Comparator.comparingInt(ReviewConceptStat::getTotal).reversed()))
+                .toList());
+
         List<String> untested = new ArrayList<>();
         for (String name : topology.nodes()) {
             if (!byConcept.containsKey(name)) {

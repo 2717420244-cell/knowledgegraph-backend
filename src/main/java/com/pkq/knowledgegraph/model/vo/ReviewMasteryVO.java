@@ -39,6 +39,15 @@ public class ReviewMasteryVO {
     /** 薄弱概念（正确率升序），最多 10 个 */
     private List<ReviewConceptStat> weakConcepts;
 
+    /**
+     * 全部已测概念（正确率升序，不截断）。
+     *
+     * <p>图谱页要「按掌握度着色」，就必须知道每个测过的概念落在哪一档——
+     * 只给 weakConcepts 的话，掌握了的节点没法标绿，等于图上一半信息是缺的。
+     * 未测概念不在这里，由前端当「灰」处理（数量 = conceptCount - testedCount）。
+     */
+    private List<ReviewConceptStat> testedConcepts;
+
     /** 未测过的概念（按图谱度数无关，随机取若干），最多 10 个 */
     private List<String> untestedConcepts;
 
