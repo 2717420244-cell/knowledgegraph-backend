@@ -10,8 +10,8 @@ import com.pkq.knowledgegraph.model.vo.GraphTopology;
 import com.pkq.knowledgegraph.model.vo.GraphTopicsVO;
 import com.pkq.knowledgegraph.model.vo.ReviewAnswerVO;
 import com.pkq.knowledgegraph.model.vo.ReviewConceptStat;
-import com.pkq.knowledgegraph.model.vo.ReviewFocusStat;
 import com.pkq.knowledgegraph.model.vo.ReviewMasteryVO;
+import com.pkq.knowledgegraph.model.vo.ReviewPlanVO;
 import com.pkq.knowledgegraph.model.vo.ReviewQuestionVO;
 import com.pkq.knowledgegraph.model.vo.ReviewSessionVO;
 import com.pkq.knowledgegraph.model.vo.ReviewTopicStat;
@@ -19,7 +19,6 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
-import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -56,43 +55,117 @@ public class ReviewService {
     private static final int MAX_WEAK_CONCEPTS = 10;
     private static final int MAX_UNTESTED_CONCEPTS = 10;
 
-    private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
+    /** 复习计划最多展示几个待巩固概念 */
+    private static final int MAX_PLAN_QUEUE = 5;
+
+    /** 聚焦某个概念出题时，相关关系少于这个数就放宽到同主题 */
+    private static final int FOCUS_MIN_EDGES = 4;
 
     private final Neo4jGraphService neo4jGraphService;
     private final ReviewRecordMapper reviewRecordMapper;
     private final NoteMapper noteMapper;
     private final ReviewTokenService reviewTokenService;
+    private final MasteryQuery masteryQuery;
 
     // ==================== 出题 ====================
 
     public ReviewSessionVO session(Long userId, int size) {
+        return session(userId, size, null);
+    }
+
+    /**
+     * 出一轮题。{@code focus} 非空时优先只考这个概念的可用关系：
+     * 聚焦不足时依次放宽到「同主题簇」和「全库」，并在 hint 里写明——
+     * 悄悄换题会让用户以为「系统按我说的做了」，实际考点已经变了。
+     */
+    public ReviewSessionVO session(Long userId, int size, String focus) {
         int want = size < MIN_SIZE || size > MAX_SIZE ? DEFAULT_SIZE : size;
+        String focusName = focus == null ? null : focus.trim();
+        if (focusName != null && focusName.isEmpty()) {
+            focusName = null;
+        }
 
         GraphTopology topology = neo4jGraphService.loadTopology(userId);
         Set<String> allowed = new HashSet<>(neo4jGraphService.allowedRelations());
         List<GraphTopology.Edge> structural = ReviewQuestionService.filterEdges(topology, allowed);
 
+        List<GraphTopology.Edge> pool = structural;
+        boolean focusFallback = false;
+        String focusHint = "";
+        if (focusName != null) {
+            // 只取「以它为主语」的关系：focus 记到主语上，指向它的入边会把成绩记到别的概念头上
+            List<GraphTopology.Edge> focused = anchored(structural, focusName);
+            int needed = Math.min(want, FOCUS_MIN_EDGES);
+            if (focused.size() >= needed) {
+                pool = focused;
+            } else {
+                GraphTopicsVO topicsVo = GraphTopicAlgorithm.cluster(topology);
+                Map<String, Integer> assignments = topicsVo.getAssignments() == null
+                        ? Map.of() : topicsVo.getAssignments();
+                Integer topicId = assignments.get(focusName);
+                List<GraphTopology.Edge> inTopic = topicId == null || topicId < 0
+                        ? List.of() : involvingTopic(structural, assignments, topicId);
+                if (inTopic.size() >= needed) {
+                    pool = inTopic;
+                    focusHint = "「" + focusName + "」相关的可用关系只有 " + focused.size()
+                            + " 条，已放宽到同一主题（" + inTopic.size() + " 条）。";
+                } else {
+                    focusFallback = true;
+                    focusHint = "「" + focusName + "」相关的可用关系不足（" + focused.size()
+                            + " 条），已改为随机出题。";
+                }
+            }
+        }
+
         Map<String, Set<Long>> conceptDocs = neo4jGraphService.loadConceptDocs(userId);
-        Map<Long, String> texts = loadNoteTexts(userId, structural, conceptDocs);
-        List<GraphTopology.Edge> usable = ReviewQuestionService.verifyBySource(structural, conceptDocs, texts);
+        Map<Long, String> texts = loadNoteTexts(userId, pool, conceptDocs);
+        List<GraphTopology.Edge> usable = ReviewQuestionService.verifyBySource(pool, conceptDocs, texts);
 
         Map<String, Integer> testedCount = new HashMap<>();
-        for (ReviewFocusStat stat : reviewRecordMapper.statsByFocus(userId)) {
-            testedCount.put(stat.getFocus(), stat.getTotal() == null ? 0 : stat.getTotal());
+        for (Map.Entry<String, MasteryQuery.Mastery> e : masteryQuery.byConcept(userId).entrySet()) {
+            testedCount.put(e.getKey(), e.getValue().total());
         }
         Set<String> exclude = new HashSet<>(reviewRecordMapper.recentKeys(userId, DENY_WINDOW_DAYS));
 
+        // 聚焦模式关掉多跳：多跳题测的是中间概念，不是用户点名要练的那个
         List<ReviewQuestionService.ReviewQuestion> questions = ReviewQuestionService.generate(
-                usable, testedCount, exclude, want, new Random());
+                usable, testedCount, exclude, want, new Random(), focusName != null);
 
         List<ReviewQuestionVO> vos = new ArrayList<>(questions.size());
         for (ReviewQuestionService.ReviewQuestion question : questions) {
             vos.add(toVO(question));
         }
 
-        log.info("复习出题 user={} 请求={} 实际={} L1={} L3={}", userId, want, vos.size(),
-                structural.size(), usable.size());
-        return new ReviewSessionVO(vos, structural.size(), usable.size(), hintOf(vos, want, structural, usable));
+        String hint = hintOf(vos, want, pool, usable);
+        if (!focusHint.isEmpty()) {
+            hint = hint.isEmpty() ? focusHint : focusHint + " " + hint;
+        }
+        log.info("复习出题 user={} 请求={} 实际={} L1={} L3={} focus={} fallback={}", userId, want, vos.size(),
+                pool.size(), usable.size(), focusName, focusFallback);
+        return new ReviewSessionVO(vos, pool.size(), usable.size(), hint, focusName, focusFallback);
+    }
+
+    private static List<GraphTopology.Edge> anchored(List<GraphTopology.Edge> edges, String name) {
+        List<GraphTopology.Edge> out = new ArrayList<>();
+        for (GraphTopology.Edge edge : edges) {
+            if (name.equals(edge.source())) {
+                out.add(edge);
+            }
+        }
+        return out;
+    }
+
+    private static List<GraphTopology.Edge> involvingTopic(List<GraphTopology.Edge> edges,
+                                                           Map<String, Integer> assignments, int topicId) {
+        List<GraphTopology.Edge> out = new ArrayList<>();
+        for (GraphTopology.Edge edge : edges) {
+            Integer source = assignments.get(edge.source());
+            Integer target = assignments.get(edge.target());
+            if ((source != null && source == topicId) || (target != null && target == topicId)) {
+                out.add(edge);
+            }
+        }
+        return out;
     }
 
     /**
@@ -262,43 +335,27 @@ public class ReviewService {
     public ReviewMasteryVO mastery(Long userId) {
         GraphTopology topology = neo4jGraphService.loadTopology(userId);
         int conceptCount = topology.nodes() == null ? 0 : topology.nodes().size();
+        Map<String, MasteryQuery.Mastery> byConcept = masteryQuery.byConcept(userId);
 
-        List<ReviewFocusStat> stats = reviewRecordMapper.statsByFocus(userId);
         ReviewMasteryVO vo = new ReviewMasteryVO();
         vo.setConceptCount(conceptCount);
-        vo.setTestedCount(stats.size());
-        vo.setUntestedCount(Math.max(0, conceptCount - stats.size()));
+        vo.setTestedCount(byConcept.size());
+        vo.setUntestedCount(Math.max(0, conceptCount - byConcept.size()));
 
         List<ReviewConceptStat> weak = new ArrayList<>();
         int totalAnswers = 0;
         int correctAnswers = 0;
-        Set<String> tested = new HashSet<>();
-        for (ReviewFocusStat stat : stats) {
-            int total = stat.getTotal() == null ? 0 : stat.getTotal();
-            int right = stat.getRightCount() == null ? 0 : stat.getRightCount();
-            if (total <= 0 || stat.getFocus() == null) {
-                continue;
-            }
-            totalAnswers += total;
-            correctAnswers += right;
-            tested.add(stat.getFocus());
-            double rate = (double) right / total;
-            String level = levelOf(total, rate);
-            switch (level) {
-                case "MASTERED" -> vo.setMasteredCount(vo.getMasteredCount() + 1);
-                case "SHAKY" -> vo.setShakyCount(vo.getShakyCount() + 1);
-                case "WEAK" -> vo.setWeakCount(vo.getWeakCount() + 1);
+        for (MasteryQuery.Mastery m : byConcept.values()) {
+            totalAnswers += m.total();
+            correctAnswers += m.correct();
+            switch (m.level()) {
+                case MasteryQuery.MASTERED -> vo.setMasteredCount(vo.getMasteredCount() + 1);
+                case MasteryQuery.SHAKY -> vo.setShakyCount(vo.getShakyCount() + 1);
+                case MasteryQuery.WEAK -> vo.setWeakCount(vo.getWeakCount() + 1);
                 default -> vo.setProbingCount(vo.getProbingCount() + 1);
             }
-            if (!"MASTERED".equals(level)) {
-                ReviewConceptStat item = new ReviewConceptStat();
-                item.setName(stat.getFocus());
-                item.setTotal(total);
-                item.setCorrect(right);
-                item.setRate(rate);
-                item.setLevel(level);
-                item.setLastAt(stat.getLastAt() == null ? "" : stat.getLastAt().format(TIME_FORMAT));
-                weak.add(item);
+            if (m.needsPractice()) {
+                weak.add(toConceptStat(m));
             }
         }
 
@@ -313,7 +370,7 @@ public class ReviewService {
 
         List<String> untested = new ArrayList<>();
         for (String name : topology.nodes()) {
-            if (!tested.contains(name)) {
+            if (!byConcept.containsKey(name)) {
                 untested.add(name);
             }
             if (untested.size() >= MAX_UNTESTED_CONCEPTS) {
@@ -324,11 +381,78 @@ public class ReviewService {
 
         // 掌握度按主题分组：平铺的薄弱清单只说「哪几个点不会」，按主题聚起来才能回答「这块是不是整体没吃透」
         GraphTopicsVO topicsVo = GraphTopicAlgorithm.cluster(topology);
-        vo.setTopicStats(buildTopicStats(topicsVo, stats));
+        vo.setTopicStats(buildTopicStats(topicsVo, byConcept));
 
         log.info("掌握度 user={} 概念={} 已测={} 作答={} 正确率={}", userId, conceptCount,
-                stats.size(), totalAnswers, String.format(Locale.ROOT, "%.2f", vo.getCorrectRate()));
+                byConcept.size(), totalAnswers, String.format(Locale.ROOT, "%.2f", vo.getCorrectRate()));
         return vo;
+    }
+
+    /**
+     * 复习计划：测过什么、还差什么、下一步练哪个。
+     *
+     * <p>队列取「非掌握」概念里正确率最低的 5 个；建议句由规则生成，不调大模型——
+     * 同一份记录重复请求必须给出同一句建议，否则用户无法判断「它是不是又乱说了」。
+     */
+    public ReviewPlanVO plan(Long userId) {
+        GraphTopology topology = neo4jGraphService.loadTopology(userId);
+        int conceptCount = topology.nodes() == null ? 0 : topology.nodes().size();
+        Map<String, MasteryQuery.Mastery> byConcept = masteryQuery.byConcept(userId);
+
+        List<ReviewConceptStat> queue = new ArrayList<>();
+        int totalAnswers = 0;
+        int correctAnswers = 0;
+        for (MasteryQuery.Mastery m : byConcept.values()) {
+            totalAnswers += m.total();
+            correctAnswers += m.correct();
+            if (m.needsPractice()) {
+                queue.add(toConceptStat(m));
+            }
+        }
+        queue.sort(Comparator.comparingDouble(ReviewConceptStat::getRate)
+                .thenComparing(Comparator.comparingInt(ReviewConceptStat::getTotal).reversed()));
+
+        List<ReviewConceptStat> limited = queue.stream().limit(MAX_PLAN_QUEUE).toList();
+
+        ReviewPlanVO vo = new ReviewPlanVO();
+        vo.setConceptCount(conceptCount);
+        vo.setTestedCount(byConcept.size());
+        vo.setHasRecord(totalAnswers > 0);
+        vo.setTotalAnswers(totalAnswers);
+        vo.setCorrectAnswers(correctAnswers);
+        vo.setCorrectRate(totalAnswers == 0 ? 0 : (double) correctAnswers / totalAnswers);
+        vo.setWeakCount(queue.size());
+        vo.setQueue(limited);
+        vo.setSuggestion(suggestionOf(totalAnswers, limited, conceptCount));
+
+        log.info("复习计划 user={} 概念={} 已测={} 待巩固={} 建议={}", userId, conceptCount,
+                byConcept.size(), queue.size(), vo.getSuggestion());
+        return vo;
+    }
+
+    private static String suggestionOf(int totalAnswers, List<ReviewConceptStat> queue, int conceptCount) {
+        if (totalAnswers == 0) {
+            return conceptCount == 0
+                    ? "图谱里还没有概念，先解析几篇笔记再来测。"
+                    : "还没有测过。先做一组 20 道题，系统才知道你哪里没掌握。";
+        }
+        if (!queue.isEmpty()) {
+            ReviewConceptStat top = queue.get(0);
+            return "「" + top.getName() + "」测了 " + top.getTotal() + " 次、对 " + top.getCorrect()
+                    + " 次，先聚焦它练 10 道。";
+        }
+        return "已测的概念都达到掌握（正确率 ≥ 80%）。可以换一批概念加测，或去补几篇还没解析的笔记。";
+    }
+
+    private static ReviewConceptStat toConceptStat(MasteryQuery.Mastery m) {
+        ReviewConceptStat item = new ReviewConceptStat();
+        item.setName(m.name());
+        item.setTotal(m.total());
+        item.setCorrect(m.correct());
+        item.setRate(m.rate());
+        item.setLevel(m.level());
+        item.setLastAt(m.lastAt());
+        return item;
     }
 
     /**
@@ -339,7 +463,7 @@ public class ReviewService {
      * 先按 薄弱+凑合 概念数降序，再按 size 降序；未归类（topicId=-1）排最后。
      */
     private static List<ReviewTopicStat> buildTopicStats(GraphTopicsVO topicsVo,
-                                                         List<ReviewFocusStat> stats) {
+                                                         Map<String, MasteryQuery.Mastery> byConcept) {
         Map<String, Integer> assignments = topicsVo.getAssignments() == null
                 ? Map.of() : topicsVo.getAssignments();
 
@@ -358,13 +482,8 @@ public class ReviewService {
         // 每主题的题数/对题数累加器，用于按「题目数」加权算主题正确率——
         // 测了 20 题的概念不该和测了 2 题的等权
         Map<Integer, int[]> totalsByTopic = new HashMap<>();
-        for (ReviewFocusStat stat : stats) {
-            int total = stat.getTotal() == null ? 0 : stat.getTotal();
-            int right = stat.getRightCount() == null ? 0 : stat.getRightCount();
-            if (total <= 0 || stat.getFocus() == null) {
-                continue;
-            }
-            Integer topicId = assignments.getOrDefault(stat.getFocus(), -1);
+        for (MasteryQuery.Mastery m : byConcept.values()) {
+            Integer topicId = assignments.getOrDefault(m.name(), -1);
             ReviewTopicStat row = byId.get(topicId);
             if (row == null) {
                 // 概念在图里但聚簇没给归属（理论上不会发生），兜一行「未归类」
@@ -376,16 +495,15 @@ public class ReviewService {
                 });
             }
             row.setTested(row.getTested() + 1);
-            double rate = (double) right / total;
-            switch (levelOf(total, rate)) {
-                case "MASTERED" -> row.setMastered(row.getMastered() + 1);
-                case "SHAKY" -> row.setShaky(row.getShaky() + 1);
-                case "WEAK" -> row.setWeak(row.getWeak() + 1);
+            switch (m.level()) {
+                case MasteryQuery.MASTERED -> row.setMastered(row.getMastered() + 1);
+                case MasteryQuery.SHAKY -> row.setShaky(row.getShaky() + 1);
+                case MasteryQuery.WEAK -> row.setWeak(row.getWeak() + 1);
                 default -> row.setProbing(row.getProbing() + 1);
             }
             int[] acc = totalsByTopic.computeIfAbsent(topicId, k -> new int[2]);
-            acc[0] += total;
-            acc[1] += right;
+            acc[0] += m.total();
+            acc[1] += m.correct();
         }
         for (Map.Entry<Integer, int[]> e : totalsByTopic.entrySet()) {
             ReviewTopicStat row = byId.get(e.getKey());
@@ -403,26 +521,6 @@ public class ReviewService {
                 .thenComparing(Comparator.comparingInt(ReviewTopicStat::getSize).reversed())
                 .thenComparing(ReviewTopicStat::getTopicName));
         return rows;
-    }
-
-    /**
-     * 五档判定。样本不足 2 次不给「掌握/薄弱」，只记「测过一次」——
-     * 4 选 1 蒙对一次就标成掌握，比不测更误导。
-     */
-    private static String levelOf(int total, double rate) {
-        if (total <= 0) {
-            return "PROBING";
-        }
-        if (total == 1) {
-            return "PROBING";
-        }
-        if (rate >= 0.8) {
-            return "MASTERED";
-        }
-        if (rate >= 0.4) {
-            return "SHAKY";
-        }
-        return "WEAK";
     }
 
     // ==================== 数据装载 ====================

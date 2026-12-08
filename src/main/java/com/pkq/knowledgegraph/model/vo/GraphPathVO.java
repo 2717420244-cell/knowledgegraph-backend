@@ -35,6 +35,42 @@ public class GraphPathVO {
     /** 环成员概念（互相依赖、先后无所谓；为空表示无环） */
     private List<Cycle> cycles;
 
+    /** 目标概念自己的掌握度（没测过为 UNTESTED） */
+    private Mastery targetMastery;
+
+    /** 前置步骤里测过的概念数（0 表示这条路一步都还没考过） */
+    private int testedSteps;
+
+    /** 前置步骤里已达掌握的概念数 */
+    private int masteredSteps;
+
+    /** 一个概念的掌握度快照；未测过时 level=UNTESTED、total=0 */
+    @Data
+    public static class Mastery {
+        /** MASTERED / SHAKY / WEAK / PROBING / UNTESTED */
+        private String level;
+        private double rate;
+        private int total;
+        private int correct;
+
+        public static Mastery of(String level, double rate, int total, int correct) {
+            Mastery m = new Mastery();
+            m.level = level;
+            m.rate = rate;
+            m.total = total;
+            m.correct = correct;
+            return m;
+        }
+
+        public static Mastery untested() {
+            return of("UNTESTED", 0, 0, 0);
+        }
+
+        public boolean mastered() {
+            return "MASTERED".equals(level);
+        }
+    }
+
     @Data
     public static class Step {
         /** 概念名 */
@@ -51,6 +87,9 @@ public class GraphPathVO {
 
         /** 它出自几篇笔记（与主题页口径一致，帮用户找阅读材料） */
         private int docs;
+
+        /** 这一概念当前的掌握度（没测过为 UNTESTED） */
+        private Mastery mastery;
 
         public static Step of(String name, int level, List<String> dependsOn,
                               List<String> requiredBy, int docs) {

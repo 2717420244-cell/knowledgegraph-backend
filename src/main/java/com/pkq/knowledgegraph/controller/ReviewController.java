@@ -4,6 +4,7 @@ import com.pkq.knowledgegraph.model.dto.ReviewAnswerRequest;
 import com.pkq.knowledgegraph.model.vo.Result;
 import com.pkq.knowledgegraph.model.vo.ReviewAnswerVO;
 import com.pkq.knowledgegraph.model.vo.ReviewMasteryVO;
+import com.pkq.knowledgegraph.model.vo.ReviewPlanVO;
 import com.pkq.knowledgegraph.model.vo.ReviewSessionVO;
 import com.pkq.knowledgegraph.security.UserPrincipal;
 import com.pkq.knowledgegraph.service.ReviewService;
@@ -32,11 +33,24 @@ public class ReviewController {
 
     /**
      * 出一轮题（默认 20 道）。返回里不含答案。
-     * GET /api/review/session?size=20
+     *
+     * <p>带 {@code focus} 时优先只考这个概念的可用关系；聚焦不足会放宽范围，
+     * 返回的 {@code focusFallback} 与 {@code hint} 会说明。
+     * GET /api/review/session?size=20&focus=分块
      */
     @GetMapping("/session")
-    public Result<ReviewSessionVO> session(@RequestParam(defaultValue = "20") int size) {
-        return Result.ok(reviewService.session(getCurrentUserId(), size));
+    public Result<ReviewSessionVO> session(@RequestParam(defaultValue = "20") int size,
+                                           @RequestParam(required = false) String focus) {
+        return Result.ok(reviewService.session(getCurrentUserId(), size, focus));
+    }
+
+    /**
+     * 复习计划：测过什么、还差什么、下一步练哪个（建议句由规则生成，不调模型）。
+     * GET /api/review/plan
+     */
+    @GetMapping("/plan")
+    public Result<ReviewPlanVO> plan() {
+        return Result.ok(reviewService.plan(getCurrentUserId()));
     }
 
     /**

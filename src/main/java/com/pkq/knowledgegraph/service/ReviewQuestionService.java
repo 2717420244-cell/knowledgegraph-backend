@@ -274,6 +274,23 @@ public final class ReviewQuestionService {
                                                 Set<String> excludeKeys,
                                                 int size,
                                                 Random random) {
+        return generate(usableEdges, testedCount, excludeKeys, size, random, false);
+    }
+
+    /**
+     * 生成一轮题目，可选择「只出单跳题」。
+     *
+     * <p>聚焦模式必须关掉多跳：多跳题测的是中间概念（focus=mid），
+     * 不是用户点名要练的那个，混进来就成了「说好了考分块，一半题在考别的」。
+     *
+     * @param singleHopOnly true 时只出关系题与方向题
+     */
+    public static List<ReviewQuestion> generate(List<GraphTopology.Edge> usableEdges,
+                                                Map<String, Integer> testedCount,
+                                                Set<String> excludeKeys,
+                                                int size,
+                                                Random random,
+                                                boolean singleHopOnly) {
         if (usableEdges == null || usableEdges.isEmpty() || size <= 0) {
             return List.of();
         }
@@ -305,7 +322,9 @@ public final class ReviewQuestionService {
                 candidates.add(directionQuestion(edge, rnd));
             }
         }
-        candidates.addAll(multihopQuestions(usableEdges, outNeighbors, allNodes, rnd));
+        if (!singleHopOnly) {
+            candidates.addAll(multihopQuestions(usableEdges, outNeighbors, allNodes, rnd));
+        }
 
         List<ReviewQuestion> pool = new ArrayList<>();
         for (ReviewQuestion question : candidates) {
