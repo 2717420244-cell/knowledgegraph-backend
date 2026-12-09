@@ -61,6 +61,9 @@ public class ReviewService {
     /** 聚焦某个概念出题时，相关关系少于这个数就放宽到同主题 */
     private static final int FOCUS_MIN_EDGES = 4;
 
+    /** 顺序模式下，链上至少要有这么多条可用关系，才值得按链出题 */
+    private static final int ORDER_MIN_EDGES = 3;
+
     private final Neo4jGraphService neo4jGraphService;
     private final ReviewRecordMapper reviewRecordMapper;
     private final NoteMapper noteMapper;
@@ -70,7 +73,11 @@ public class ReviewService {
     // ==================== 出题 ====================
 
     public ReviewSessionVO session(Long userId, int size) {
-        return session(userId, size, null);
+        return session(userId, size, null, null);
+    }
+
+    public ReviewSessionVO session(Long userId, int size, String focus) {
+        return session(userId, size, focus, null);
     }
 
     /**
@@ -78,7 +85,7 @@ public class ReviewService {
      * 聚焦不足时依次放宽到「同主题簇」和「全库」，并在 hint 里写明——
      * 悄悄换题会让用户以为「系统按我说的做了」，实际考点已经变了。
      */
-    public ReviewSessionVO session(Long userId, int size, String focus) {
+    public ReviewSessionVO session(Long userId, int size, String focus, String target) {
         int want = size < MIN_SIZE || size > MAX_SIZE ? DEFAULT_SIZE : size;
         String focusName = focus == null ? null : focus.trim();
         if (focusName != null && focusName.isEmpty()) {
@@ -92,7 +99,48 @@ public class ReviewService {
         List<GraphTopology.Edge> pool = structural;
         boolean focusFallback = false;
         String focusHint = "";
-        if (focusName != null) {
+
+        // 顺序模式：目标概念非空时，先算出「从最远的前置到目标」的队列，
+        // 再把题库限制在这条链上、按队列顺序排出题序——顺序是图给的，不是随机的
+        String targetName = target == null ? null : target.trim();
+        if (targetName != null && targetName.isEmpty()) {
+            targetName = null;
+        }
+        Map<String, Integer> orderIndex = Map.of();
+        if (targetName != null) {
+            List<ReviewOrderService.Item> order = ReviewOrderService.prerequisiteOrder(topology, targetName, want);
+            if (order.isEmpty()) {
+                focusHint = "「" + targetName + "」在图谱里没有记录到前置关系（或它不在图里），本轮按随机出题。";
+            } else {
+                Map<String, Integer> index = new HashMap<>();
+                for (int i = 0; i < order.size(); i++) {
+                    index.put(order.get(i).concept(), i);
+                }
+                List<GraphTopology.Edge> onPath = new ArrayList<>();
+                for (GraphTopology.Edge edge : structural) {
+                    if (index.containsKey(edge.source())) {
+                        onPath.add(edge);
+                    }
+                }
+                boolean chainEnough = onPath.size() >= Math.min(want, ORDER_MIN_EDGES);
+                if (chainEnough) {
+                    pool = onPath;
+                }
+                orderIndex = index;
+                if (order.size() <= 1) {
+                    // 只有目标本身：要么它是叶子，要么它的前置都是 RELATED_TO（没有方向语义）
+                    focusHint = "「" + targetName + "」在图谱里没有方向明确的前置关系（IS_A / DEPENDS_ON），"
+                            + "本轮按全库出题。";
+                } else if (!chainEnough) {
+                    focusHint = "顺序来自图谱：" + ReviewOrderService.describe(order)
+                            + "；但这条链上只有 " + onPath.size() + " 条可用关系，不够凑一轮，"
+                            + "本轮改从全库抽题，顺序只保证目标排在最后。";
+                } else {
+                    focusHint = "顺序来自图谱：" + ReviewOrderService.describe(order)
+                            + "（先修最远的前置，最后才是目标本身）。";
+                }
+            }
+        } else if (focusName != null) {
             // 只取「以它为主语」的关系：focus 记到主语上，指向它的入边会把成绩记到别的概念头上
             List<GraphTopology.Edge> focused = anchored(structural, focusName);
             int needed = Math.min(want, FOCUS_MIN_EDGES);
@@ -130,6 +178,13 @@ public class ReviewService {
         // 聚焦模式关掉多跳：多跳题测的是中间概念，不是用户点名要练的那个
         List<ReviewQuestionService.ReviewQuestion> questions = ReviewQuestionService.generate(
                 usable, testedCount, exclude, want, new Random(), focusName != null);
+
+        // 按图谱算出的队列重排：同一概念的两道题挨着，概念之间的先后与图谱一致
+        if (!orderIndex.isEmpty()) {
+            Map<String, Integer> finalIndex = orderIndex;
+            questions = new ArrayList<>(questions);
+            questions.sort(Comparator.comparingInt(q -> finalIndex.getOrDefault(q.subject(), Integer.MAX_VALUE)));
+        }
 
         List<ReviewQuestionVO> vos = new ArrayList<>(questions.size());
         for (ReviewQuestionService.ReviewQuestion question : questions) {

@@ -36,12 +36,16 @@ public class ReviewController {
      *
      * <p>带 {@code focus} 时优先只考这个概念的可用关系；聚焦不足会放宽范围，
      * 返回的 {@code focusFallback} 与 {@code hint} 会说明。
-     * GET /api/review/session?size=20&focus=分块
+     *
+     * <p>带 {@code target} 时按图谱的「前置优先」顺序出题（{@link com.pkq.knowledgegraph.service.ReviewOrderService}）：
+     * 目标概念排最后，越远的前置越靠前。
+     * GET /api/review/session?size=10&target=真核细胞
      */
     @GetMapping("/session")
     public Result<ReviewSessionVO> session(@RequestParam(defaultValue = "20") int size,
-                                           @RequestParam(required = false) String focus) {
-        return Result.ok(reviewService.session(getCurrentUserId(), size, focus));
+                                           @RequestParam(required = false) String focus,
+                                           @RequestParam(required = false) String target) {
+        return Result.ok(reviewService.session(getCurrentUserId(), size, focus, target));
     }
 
     /**

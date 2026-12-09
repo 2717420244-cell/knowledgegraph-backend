@@ -121,7 +121,7 @@ public final class ApiCatalog {
             new Endpoint("GET", "/api/review/session", "复习",
                     "出一轮复习题（关系类型 / 方向 / 多跳），题面与选项来自图谱结构，答案不下发（只发加密凭据）；"
                             + "focus 可指定只考某个概念的相关关系，不足时放宽并在 hint 里说明", true,
-                    List.of("size=20", "focus?"), null),
+                    List.of("size=20", "focus?", "target?"), null),
             new Endpoint("GET", "/api/review/plan", "复习",
                     "复习计划：测过多少、还差多少、待巩固队列与下一步建议（规则生成，不调模型）", true,
                     List.of(), null),

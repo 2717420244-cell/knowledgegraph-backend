@@ -106,6 +106,26 @@ public final class ReviewQuestionService {
         return RELATION_LABELS.getOrDefault(relation, relation);
     }
 
+    /**
+     * 把一条边说成一句人话（题面与选项都用它，不再把 IS_A / USED_IN 这类枚举名摆到卷面上）。
+     *
+     * <p>方向按边的方向读：{@code 「主语」需要「宾语」}。用「需要/用于/属于/由…提出」而不是
+     * 「依赖/用于/属于/创建」，是因为前者更像教材里的说法——同一件事，换个动词就从「数据库字段」
+     * 变成了「学科语言」。
+     */
+    static String claimOf(String relation, String subject, String object) {
+        String s = "「" + subject + "」";
+        String o = "「" + object + "」";
+        return switch (relation) {
+            case "DEPENDS_ON" -> s + "需要" + o;
+            case "USED_IN" -> s + "用于" + o;
+            case "IS_A" -> s + "属于" + o;
+            case "CREATED_BY" -> s + "由" + o + "提出";
+            case "RELATED_TO" -> s + "与" + o + "有关";
+            default -> s + "与" + o + "的关系是" + labelOf(relation);
+        };
+    }
+
     // ==================== 闸门一：结构过滤 ====================
 
     /**
@@ -443,20 +463,31 @@ public final class ReviewQuestionService {
                                                    Set<String> allTypes,
                                                    Random random) {
         String correct = edge.relationship();
+        // 「相关」是对称兜底类型，问「A 和 B 是什么关系」时它永远「也对」，不能当正解
+        if (RELATED_TO.equals(correct)) {
+            return null;
+        }
         // 近邻干扰项：主语的其他出边类型 + 宾语的其他入边类型。
         // 这两类是「同一片语境里出现过的关系」，比全库随机抽的更难，也更像真错。
         Set<String> near = new TreeSet<>();
         near.addAll(outTypes.getOrDefault(edge.source(), Set.of()));
         near.addAll(inTypes.getOrDefault(edge.target(), Set.of()));
         near.remove(correct);
+        // 「与…有关」永远说得通（它是最弱的一种关系），当干扰项等于送分，直接不进选项
+        near.remove(RELATED_TO);
 
         List<String> distractors = new ArrayList<>(near);
         if (distractors.size() > MAX_OPTIONS - 1) {
             distractors = new ArrayList<>(distractors.subList(0, MAX_OPTIONS - 1));
         }
         if (distractors.size() < MAX_OPTIONS - 1) {
-            List<String> rest = new ArrayList<>(new TreeSet<>(allTypes));
-            rest.remove(correct);
+            // 用「全部有名字的关系类型」兜底，而不是「本轮 usable 里出现过的类型」：
+            // 后者在题库很小时只有两三种，凑不出四个选项，题就退化成 50/50
+            Set<String> universe = new TreeSet<>(RELATION_LABELS.keySet());
+            universe.addAll(allTypes);
+            universe.remove(correct);
+            universe.remove(RELATED_TO);
+            List<String> rest = new ArrayList<>(universe);
             rest.removeAll(distractors);
             Collections.shuffle(rest, random);
             for (String type : rest) {
@@ -475,13 +506,15 @@ public final class ReviewQuestionService {
                 : near.isEmpty() ? Difficulty.EASY : Difficulty.NORMAL;
 
         List<Option> options = new ArrayList<>();
-        options.add(new Option(correct, labelOf(correct)));
+        options.add(new Option(correct, claimOf(correct, edge.source(), edge.target())));
         for (String type : distractors) {
-            options.add(new Option(type, labelOf(type)));
+            options.add(new Option(type, claimOf(type, edge.source(), edge.target())));
         }
         Collections.shuffle(options, random);
 
-        String prompt = "「" + edge.source() + "」和「" + edge.target() + "」之间是什么关系？";
+        // 题面不再问「是什么关系」：卷子上不会这么问，改成「哪一句成立」，
+        // 四个选项是四句完整的说法，读起来是一道判断题而不是一道本体填空题
+        String prompt = "根据你在笔记里写的内容，下面哪一句成立？";
         return new ReviewQuestion(key(QuestionType.RELATION, edge.source(), correct, edge.target(), null),
                 QuestionType.RELATION, edge.source(), difficulty,
                 edge.source(), correct, edge.target(), null,
@@ -495,16 +528,14 @@ public final class ReviewQuestionService {
      * 强行出题会变成「两个都对吧」的无效题。
      */
     private static ReviewQuestion directionQuestion(GraphTopology.Edge edge, Random random) {
-        String label = labelOf(edge.relationship());
-        String forward = "「" + edge.source() + "」→「" + edge.target() + "」（" + label + "）";
-        String reverse = "「" + edge.target() + "」→「" + edge.source() + "」（" + label + "）";
+        String forward = claimOf(edge.relationship(), edge.source(), edge.target());
+        String reverse = claimOf(edge.relationship(), edge.target(), edge.source());
         List<Option> options = new ArrayList<>();
         options.add(new Option("F", forward));
         options.add(new Option("R", reverse));
         Collections.shuffle(options, random);
 
-        String prompt = "笔记里记录的「" + edge.source() + "」与「" + edge.target()
-                + "」之间的关系是「" + label + "」。下面哪一句是对的？";
+        String prompt = "你的笔记里写的是下面哪一种？";
         return new ReviewQuestion(key(QuestionType.DIRECTION, edge.source(), edge.relationship(), edge.target(), null),
                 QuestionType.DIRECTION, edge.source(), Difficulty.NORMAL,
                 edge.source(), edge.relationship(), edge.target(), null,
