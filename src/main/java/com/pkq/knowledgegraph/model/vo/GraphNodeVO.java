@@ -22,4 +22,12 @@ public class GraphNodeVO {
 
     /** 度数（连了几条边），前端用它决定节点大小 */
     private int degree;
+
+    /**
+     * 是否「本篇笔记之外」的邻居节点。
+     *
+     * <p>只有 `GET /api/notes/{id}/graph` 会把一跳外连邻居一起返回：
+     * 不带上它们，就看不出这篇笔记提出的概念挂在整张图的哪个位置。
+     */
+    private boolean external;
 }

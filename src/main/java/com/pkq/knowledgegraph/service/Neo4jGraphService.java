@@ -660,6 +660,99 @@ public class Neo4jGraphService {
         return graph;
     }
 
+    // ==================== 查询：单篇笔记的图谱 ====================
+
+    /**
+     * 一篇笔记在图谱里贡献的那一块。
+     *
+     * <p>两段查询而不是一段：先取这篇笔记 CONTAINS 的实体（「它提出了什么」），
+     * 再取这些实体的一跳外连邻居（「它们挂在整张图的哪里」）。外部邻居标 external=true，
+     * 前端画成浅色、不计入这篇笔记的贡献数。
+     *
+     * <p>外部邻居按度数排序并限量：一篇笔记若是枢纽（比如总纲），一跳邻居可能有上百个，
+     * 全画出来会把这块子图变成整张图。
+     */
+    public GraphVO getNoteGraph(Long noteId, Long ownerId) {
+        List<Node> inside = neo4jClient.query("""
+                        MATCH (:Document {id: $noteId, ownerId: $ownerId})-[:CONTAINS]->(n)
+                        WHERE %s
+                        RETURN collect(DISTINCT n) AS nodes
+                        """.formatted(visibleEntity("n")))
+                .bind(noteId).to("noteId")
+                .bind(ownerId).to("ownerId")
+                .fetch()
+                .one()
+                .map(row -> castNodes(row.get("nodes")))
+                .orElse(List.of());
+
+        if (inside.isEmpty()) {
+            GraphVO empty = new GraphVO();
+            empty.setTotalNodes(0);
+            return empty;
+        }
+
+        Set<String> insideIds = new HashSet<>();
+        for (Node n : inside) {
+            insideIds.add(n.elementId());
+        }
+
+        int room = Math.max(0, MAX_GRAPH_NODES - inside.size());
+        List<Node> outside = List.of();
+        if (room > 0) {
+            outside = neo4jClient.query("""
+                            MATCH (:Document {id: $noteId, ownerId: $ownerId})-[:CONTAINS]->(n)--(m)
+                            WHERE %s
+                            WITH DISTINCT m, size([(m)--() | 1]) AS deg
+                            ORDER BY deg DESC
+                            LIMIT $limit
+                            RETURN collect(m) AS nodes
+                            """.formatted(visibleEntity("m")))
+                    .bind(noteId).to("noteId")
+                    .bind(ownerId).to("ownerId")
+                    .bind(room * 2).to("limit")
+                    .fetch()
+                    .one()
+                    .map(row -> castNodes(row.get("nodes")))
+                    .orElse(List.of());
+        }
+
+        // 邻居里可能混进「同时被本篇 CONTAINS」的实体，以及重复项，这里按 id 去重并剔除内部节点
+        Map<String, Node> merged = new LinkedHashMap<>();
+        for (Node n : inside) {
+            merged.put(n.elementId(), n);
+        }
+        int externalCount = 0;
+        for (Node n : outside) {
+            if (insideIds.contains(n.elementId()) || merged.containsKey(n.elementId())) {
+                continue;
+            }
+            if (externalCount >= room) {
+                break;
+            }
+            merged.put(n.elementId(), n);
+            externalCount++;
+        }
+
+        GraphVO graph = buildGraph(new ArrayList<>(merged.values()),
+                fetchRelationshipsBetween(new ArrayList<>(merged.values())));
+        for (GraphNodeVO vo : graph.getNodes()) {
+            vo.setExternal(!insideIds.contains(vo.getId()));
+        }
+        graph.setTotalNodes(inside.size());
+        graph.setTruncated(externalCount >= room && !outside.isEmpty());
+        log.info("笔记图谱, noteId={}, ownerId={}, inside={}, external={}, edges={}",
+                noteId, ownerId, inside.size(), externalCount, graph.getEdges().size());
+        return graph;
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<Node> castNodes(Object raw) {
+        if (raw == null) {
+            return List.of();
+        }
+        return (List<Node>) raw;
+    }
+
     /**
      * 只保留关联度最高的 max 个节点，并丢掉两端不都在结果集里的边。
      * 度数高的是"枢纽概念"，截断时优先保留它们；孤立节点下钻时再单独看。

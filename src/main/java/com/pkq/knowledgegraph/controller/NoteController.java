@@ -7,6 +7,7 @@ import com.pkq.knowledgegraph.model.vo.Result;
 import com.pkq.knowledgegraph.security.UserPrincipal;
 import com.pkq.knowledgegraph.service.NoteImportService;
 import com.pkq.knowledgegraph.service.NoteService;
+import com.pkq.knowledgegraph.service.Neo4jGraphService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.core.Authentication;
@@ -23,6 +24,7 @@ public class NoteController {
 
     private final NoteService noteService;
     private final NoteImportService noteImportService;
+    private final Neo4jGraphService neo4jGraphService;
 
     // ==================== 创建 ====================
 
@@ -85,6 +87,18 @@ public class NoteController {
         Long userId = getCurrentUserId();
         NoteVO vo = noteService.getById(id, userId);
         return Result.ok(vo);
+    }
+
+    // ==================== 单篇笔记的图谱 ====================
+
+    /**
+     * 这篇笔记在图谱里贡献的那一块：它抽出的实体 + 这些实体的一跳外连邻居。
+     * 阅读页用它把「这篇笔记 → 图里的位置」接上。
+     */
+    @GetMapping("/{id}/graph")
+    public Result<com.pkq.knowledgegraph.model.vo.GraphVO> graph(@PathVariable Long id) {
+        Long userId = getCurrentUserId();
+        return Result.ok(neo4jGraphService.getNoteGraph(id, userId));
     }
 
     // ==================== 搜索 ====================

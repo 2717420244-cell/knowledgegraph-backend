@@ -53,6 +53,8 @@ public final class ApiCatalog {
                     List.of("q"), null),
             new Endpoint("POST", "/api/notes/{id}/parse", "笔记", "解析笔记：抽取实体关系写入图谱（5 分钟内同正文走缓存）", true,
                     List.of("id"), null),
+            new Endpoint("GET", "/api/notes/{id}/graph", "笔记", "单篇笔记贡献的图谱：它抽出的实体 + 一跳外连邻居（external=true）", true,
+                    List.of("id"), null),
 
             // 图谱
             new Endpoint("GET", "/api/graph/overview", "图谱", "全图概览（截断至 300 个实体，返回 totalNodes / truncated）", true,
