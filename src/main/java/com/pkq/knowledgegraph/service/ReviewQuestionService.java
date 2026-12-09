@@ -63,7 +63,7 @@ public final class ReviewQuestionService {
     private static final String KEY_JOIN = "|";
 
     public enum QuestionType {
-        RELATION, DIRECTION, MULTIHOP
+        RELATION, DIRECTION, MULTIHOP, CLOZE
     }
 
     public enum Difficulty {
@@ -368,6 +368,205 @@ public final class ReviewQuestionService {
      * 排序又只看难度，一整轮就会全是「中间概念是谁」——同一种题连做 20 遍，
      * 考出来的信息比填空题还单一。
      */
+    // ==================== 填空题（选填） ====================
+
+    /**
+     * 从笔记原句里挖一个空，选项是概念名——这是最像试卷的一种题。
+     *
+     * <p>为什么不用「A 和 B 是什么关系」：关系类型是抽取器的内部枚举，翻成中文就是
+     * 「属于 / 用于 / 依赖 / 相关」，卷子上不会这么问；而且原文里的动词（观察、命名）
+     * 在抽取时被压成了 RELATED_TO，考「关系」考的是抽取器的词汇表，不是你的笔记。
+     *
+     * <p>约束：空只能挖一个、句子必须同时出现两个概念（另一个是语境）、
+     * 干扰项不能出现在句子里（否则一句话里有两个正确答案）。
+     */
+    public static List<ReviewQuestion> clozeQuestions(List<GraphTopology.Edge> edges,
+                                                     Map<Long, String> texts,
+                                                     Set<String> exclude,
+                                                     List<String> universe,
+                                                     int max,
+                                                     Random random) {
+        List<ReviewQuestion> out = new ArrayList<>();
+        if (edges == null || edges.isEmpty() || texts == null || texts.isEmpty() || max <= 0) {
+            return out;
+        }
+        List<String> sentences = new ArrayList<>();
+        for (String text : texts.values()) {
+            sentences.addAll(sentencesOf(text));
+        }
+        if (sentences.isEmpty()) {
+            return out;
+        }
+
+        List<GraphTopology.Edge> shuffled = new ArrayList<>(edges);
+        Collections.shuffle(shuffled, random);
+        Map<String, Integer> perFocus = new HashMap<>();
+        Set<String> usedKeys = new HashSet<>();
+        // 同一句话可能被多条边复用（真核生物→动物、真核生物→植物 都落在同一句里），
+        // 只按 key 去重会连着出两道一模一样的题，这里按「答案 + 句子」再去一次
+        Set<String> usedStems = new HashSet<>();
+
+        for (GraphTopology.Edge edge : shuffled) {
+            if (out.size() >= max) {
+                break;
+            }
+            String a = edge.source();
+            String b = edge.target();
+            if (a == null || b == null || a.length() < MIN_NAME_LENGTH || b.length() < MIN_NAME_LENGTH) {
+                continue;
+            }
+            // 「细胞」与「真核细胞」互相包含：挖空之后句子会出现「真核____」这种歧义，直接跳过
+            if (a.contains(b) || b.contains(a)) {
+                continue;
+            }
+            String sentence = shortestSentenceWith(sentences, a, b);
+            boolean blankSubject = Math.floorMod((a + "|" + b + "|" + edge.relationship()).hashCode(), 2) == 0;
+            String answer = blankSubject ? a : b;
+            String other = blankSubject ? b : a;
+            if (sentence == null) {
+                // 两个概念常被抽到相邻两段里，同一句里同时出现的情形不多。
+                // 退一步：只要句子里出现了其中一个 + 至少另一个已知概念（语境仍在），
+                // 就挖那个出现的——这比「因为跨段就一道填空题都出不了」有用。
+                List<String> byLength = new ArrayList<>(sentences);
+                byLength.sort(Comparator.comparingInt(String::length));
+                for (String candidate : byLength) {
+                    boolean hasA = containsName(candidate, a);
+                    boolean hasB = containsName(candidate, b);
+                    if (hasA == hasB) {
+                        continue;
+                    }
+                    String one = hasA ? a : b;
+                    if (!hasContext(candidate, universe, one)) {
+                        continue;
+                    }
+                    sentence = candidate;
+                    answer = one;
+                    other = hasA ? b : a;
+                    break;
+                }
+            }
+            if (sentence == null) {
+                continue;
+            }
+            String stem = blankFirst(sentence, answer);
+            if (stem == null) {
+                continue;
+            }
+            String key = keyOf(QuestionType.CLOZE.name(), answer, edge.relationship(), other, null);
+            if (exclude != null && exclude.contains(key)) {
+                continue;
+            }
+            if (!usedStems.add(answer + "|" + stem)) {
+                continue;
+            }
+            if (perFocus.getOrDefault(answer, 0) >= MAX_PER_CONCEPT || !usedKeys.add(key)) {
+                continue;
+            }
+            List<Option> options = clozeOptions(answer, stem, universe, random);
+            if (options == null) {
+                continue;
+            }
+            perFocus.merge(answer, 1, Integer::sum);
+            out.add(new ReviewQuestion(key, QuestionType.CLOZE, answer, Difficulty.NORMAL,
+                    answer, edge.relationship(), other, "", stem, options, answer));
+        }
+        return out;
+    }
+
+    private static List<String> sentencesOf(String text) {
+        List<String> out = new ArrayList<>();
+        if (text == null) {
+            return out;
+        }
+        // 去 Markdown 标记：标题的 #、列表的 -/*、加粗的 **，否则题面会带着符号出现
+        String cleaned = text.replace("\r", "")
+                .replace("**", "")
+                .replaceAll("(?m)^\\s*[#>\\-\\*]+\\s*", "")
+                .replaceAll("(?m)^\\s*\\d+[.、]\\s*", "");
+        // 只收「以句号/问号/叹号结尾」的完整句：按换行切出来的标题、步骤片段
+        // 挖空之后会变成「#的使用步骤」这种不成句的东西
+        for (String raw : cleaned.split("(?<=[。！？!?])")) {
+            String s = raw.replaceAll("\\s+", " ").trim();
+            if (s.length() < 10 || s.length() > 120) {
+                continue;
+            }
+            if (!s.matches(".*[。！？!?]$")) {
+                continue;
+            }
+            out.add(s);
+        }
+        return out;
+    }
+
+    private static boolean containsName(String sentence, String name) {
+        return sentence.toLowerCase(Locale.ROOT).contains(name.toLowerCase(Locale.ROOT));
+    }
+
+    /** 句子里的语境：除自己之外还出现了至少一个已知概念 */
+    private static boolean hasContext(String sentence, List<String> universe, String self) {
+        for (String name : universe) {
+            if (name == null || name.length() < MIN_NAME_LENGTH || name.equals(self)) {
+                continue;
+            }
+            if (containsName(sentence, name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String shortestSentenceWith(List<String> sentences, String a, String b) {
+        String best = null;
+        for (String s : sentences) {
+            String lower = s.toLowerCase(Locale.ROOT);
+            if (lower.contains(a.toLowerCase(Locale.ROOT)) && lower.contains(b.toLowerCase(Locale.ROOT))) {
+                if (best == null || s.length() < best.length()) {
+                    best = s;
+                }
+            }
+        }
+        return best;
+    }
+
+    /** 只挖第一次出现；挖完还含有答案说明句子里出现了两次，作废 */
+    private static String blankFirst(String sentence, String name) {
+        int at = sentence.toLowerCase(Locale.ROOT).indexOf(name.toLowerCase(Locale.ROOT));
+        if (at < 0) {
+            return null;
+        }
+        String stem = sentence.substring(0, at) + "____" + sentence.substring(at + name.length());
+        return stem.toLowerCase(Locale.ROOT).contains(name.toLowerCase(Locale.ROOT)) ? null : stem;
+    }
+
+    /** 三个干扰项：不能是答案、不能出现在句子里（否则一句话有两个正确答案） */
+    private static List<Option> clozeOptions(String answer, String stem, List<String> universe, Random random) {
+        Set<String> taken = new HashSet<>();
+        taken.add(answer);
+        String lowerStem = stem.toLowerCase(Locale.ROOT);
+        List<String> pool = new ArrayList<>();
+        for (String name : universe) {
+            if (name == null || name.length() < MIN_NAME_LENGTH || taken.contains(name)) {
+                continue;
+            }
+            if (lowerStem.contains(name.toLowerCase(Locale.ROOT))) {
+                continue;
+            }
+            pool.add(name);
+        }
+        if (pool.size() < MAX_OPTIONS - 1) {
+            return null;
+        }
+        Collections.shuffle(pool, random);
+        List<Option> options = new ArrayList<>();
+        options.add(new Option(answer, answer));
+        for (int i = 0; i < MAX_OPTIONS - 1; i++) {
+            String name = pool.get(i);
+            options.add(new Option(name, name));
+        }
+        Collections.shuffle(options, random);
+        return options;
+    }
+
     private static List<ReviewQuestion> interleaveByType(List<ReviewQuestion> sorted) {
         List<List<ReviewQuestion>> buckets = new ArrayList<>();
         for (QuestionType type : QuestionType.values()) {

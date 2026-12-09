@@ -176,8 +176,45 @@ public class ReviewService {
         Set<String> exclude = new HashSet<>(reviewRecordMapper.recentKeys(userId, DENY_WINDOW_DAYS));
 
         // 聚焦模式关掉多跳：多跳题测的是中间概念，不是用户点名要练的那个
-        List<ReviewQuestionService.ReviewQuestion> questions = ReviewQuestionService.generate(
-                usable, testedCount, exclude, want, new Random(), focusName != null);
+        // 填空优先：题面来自笔记原句，最像试卷；不够再用关系/方向题补位
+        // 干扰项只从「通过出处核验的边」里出现过的概念中取：直接用全部节点会混进
+        // 「取镜和安放」「平面镜」这类步骤词，选项一眼假
+        Set<String> clozeUniverse = new HashSet<>();
+        for (GraphTopology.Edge edge : usable) {
+            clozeUniverse.add(edge.source());
+            clozeUniverse.add(edge.target());
+        }
+        List<ReviewQuestionService.ReviewQuestion> questions = new ArrayList<>(
+                ReviewQuestionService.clozeQuestions(usable, texts, exclude,
+                        new ArrayList<>(clozeUniverse), want, new Random()));
+        int remain = want - questions.size();
+        if (remain > 0) {
+            Set<String> keys = new HashSet<>();
+            for (ReviewQuestionService.ReviewQuestion q : questions) {
+                keys.add(q.key());
+            }
+            for (ReviewQuestionService.ReviewQuestion q : ReviewQuestionService.generate(
+                    usable, testedCount, exclude, remain, new Random(), focusName != null)) {
+                if (questions.size() >= want) {
+                    break;
+                }
+                if (keys.add(q.key())) {
+                    questions.add(q);
+                }
+            }
+        }
+
+        // 关系/方向题只在不缺题时补位：它们考的是抽取类型，读起来像「计算机内容」，
+        // 一轮里留太多会把填空题挤掉；填空题不够时宁可这轮短一点
+        int floor = Math.max(3, want / 2);
+        for (java.util.Iterator<ReviewQuestionService.ReviewQuestion> it = questions.iterator(); it.hasNext(); ) {
+            ReviewQuestionService.ReviewQuestion q = it.next();
+            boolean weakType = q.type() == ReviewQuestionService.QuestionType.RELATION
+                    || q.type() == ReviewQuestionService.QuestionType.DIRECTION;
+            if (weakType && questions.size() > floor) {
+                it.remove();
+            }
+        }
 
         // 按图谱算出的队列重排：同一概念的两道题挨着，概念之间的先后与图谱一致
         if (!orderIndex.isEmpty()) {
@@ -292,6 +329,11 @@ public class ReviewService {
                 correctKey = "F";
                 focus = subject;
             }
+            case CLOZE -> {
+                // 填空题的答案就是被挖掉的那个概念：出题时把答案放在 subject 里加密下发
+                correctKey = subject;
+                focus = subject;
+            }
             default -> {
                 if (mid.isEmpty()) {
                     throw new BusinessException(400, "多跳题缺少中间节点");
@@ -345,6 +387,7 @@ public class ReviewService {
             case RELATION -> ReviewQuestionService.labelOf(relation);
             case DIRECTION -> "「" + subject + "」→「" + object + "」（" + ReviewQuestionService.labelOf(relation) + "）";
             case MULTIHOP -> mid;
+            case CLOZE -> "「" + subject + "」";
         };
     }
 
@@ -368,6 +411,9 @@ public class ReviewService {
                     ? "对。「" + subject + "」先连到「" + mid + "」，再从「" + mid + "」连到「" + object + "」。"
                     : "错。中间概念是「" + mid + "」：「" + subject + "」连到「" + mid
                     + "」，「" + mid + "」再连到「" + object + "」。";
+            case CLOZE -> correct
+                    ? "对。空格里是「" + subject + "」，你的笔记就是这么写的。"
+                    : "错。空格里应该是「" + subject + "」，你填的是「" + chosen + "」。";
         };
     }
 
