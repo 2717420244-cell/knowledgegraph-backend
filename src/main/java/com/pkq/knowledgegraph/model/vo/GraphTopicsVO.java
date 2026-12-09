@@ -72,6 +72,32 @@ public class GraphTopicsVO {
 
         /** 这个簇连向其他簇的桥概念 */
         private List<TopicBridge> bridges = new ArrayList<>();
+
+        /** 支撑这个主题的笔记数（去重；一篇笔记会同时支撑多个主题） */
+        private int noteCount;
+
+        /** 支撑这个主题的笔记（按贡献概念数降序，最多 5 篇） */
+        private List<NoteRef> notes = new ArrayList<>();
+    }
+
+    /** 主题 → 笔记的落点：让「主题」也能回得到原文 */
+    @Data
+    public static class NoteRef {
+
+        private Long id;
+
+        private String title;
+
+        /** 这篇笔记为当前主题贡献了几个概念 */
+        private int concepts;
+
+        public static NoteRef of(Long id, String title, int concepts) {
+            NoteRef ref = new NoteRef();
+            ref.setId(id);
+            ref.setTitle(title);
+            ref.setConcepts(concepts);
+            return ref;
+        }
     }
 
     @Data
