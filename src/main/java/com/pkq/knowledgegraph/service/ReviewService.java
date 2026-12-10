@@ -657,9 +657,9 @@ public class ReviewService {
             }
         }
 
-        // 每主题的题数/对题数累加器，用于按「题目数」加权算主题正确率——
-        // 测了 20 题的概念不该和测了 2 题的等权
-        Map<Integer, int[]> totalsByTopic = new HashMap<>();
+        // 主题掌握度 = 组内每个概念的掌握度取平均，**没测过的概念按 0 计**（分母是组内全部概念）。
+        // 只统计测过的概念会让「18 个没测 + 1 个满分」显示成 100%，与「这块我到底会不会」无关。
+        Map<Integer, double[]> rateByTopic = new HashMap<>();
         for (MasteryQuery.Mastery m : byConcept.values()) {
             Integer topicId = assignments.getOrDefault(m.name(), -1);
             ReviewTopicStat row = byId.get(topicId);
@@ -679,16 +679,18 @@ public class ReviewService {
                 case MasteryQuery.WEAK -> row.setWeak(row.getWeak() + 1);
                 default -> row.setProbing(row.getProbing() + 1);
             }
-            int[] acc = totalsByTopic.computeIfAbsent(topicId, k -> new int[2]);
-            acc[0] += m.total();
-            acc[1] += m.correct();
+            double[] acc = rateByTopic.computeIfAbsent(topicId, k -> new double[2]);
+            acc[0] += m.rate();
+            acc[1] += 1;
         }
-        for (Map.Entry<Integer, int[]> e : totalsByTopic.entrySet()) {
+        for (Map.Entry<Integer, double[]> e : rateByTopic.entrySet()) {
             ReviewTopicStat row = byId.get(e.getKey());
-            if (row != null) {
-                int[] acc = e.getValue();
-                row.setRate(acc[0] == 0 ? 0 : (double) acc[1] / acc[0]);
+            if (row == null) {
+                continue;
             }
+            // size 为 0 说明这一行是兜底建出来的「未归类」，此时分母退回已测概念数
+            int nodes = row.getSize() > 0 ? row.getSize() : (int) e.getValue()[1];
+            row.setRate(nodes == 0 ? 0 : e.getValue()[0] / nodes);
         }
 
         List<ReviewTopicStat> rows = new ArrayList<>(byId.values());
