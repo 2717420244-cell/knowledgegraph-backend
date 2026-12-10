@@ -29,14 +29,20 @@ import java.util.Set;
  *       排序完全确定，两次调用结果一致。</li>
  * </ol>
  *
- * <p>只用 DEPENDS_ON 一种边：RELATED_TO 是「相关」不是「依赖」，把它当依赖
- * 会把大量不相关的概念拖进路径（真图里 RELATED_TO 占 39.7%）。
- * 宁可路径短而准，不要长而水。
+ * <p>只沿「有先后语义」的两种边走：DEPENDS_ON（A 依赖 B ⇒ 先 B 后 A）和
+ * IS_A（A 是 B 的一种 ⇒ 先 B 后 A）。两者都读作「source -[T]-> target，target 是前置」，
+ * 所以共用同一套反向 BFS。RELATED_TO 是「相关」不是「依赖」，把它当依赖会把大量不相关
+ * 的概念拖进路径（真图里 RELATED_TO 占 37.6%）。宁可路径短而准，不要长而水。
+ *
+ * <p>口径必须与 {@link ReviewOrderService#ORDER_RELATIONS} 保持一致：概念页的「学习路径」
+ * 和自测的「按顺序复习」是同一件事，只认 DEPENDS_ON 会让两处给出不同的先后。
  */
 public final class GraphPathAlgorithm {
 
-    /** 学习路径只沿这种边走 */
+    /** 学习路径只沿这两种边走（target 是 source 的前置） */
     static final String DEPENDS = "DEPENDS_ON";
+    static final String IS_A = "IS_A";
+    private static final Set<String> ORDER_RELATIONS = Set.of(DEPENDS, IS_A);
 
     /** 步数上限：防止目标概念是超级枢纽时把半张图塞进路径 */
     static final int MAX_STEPS = 100;
@@ -66,14 +72,14 @@ public final class GraphPathAlgorithm {
             return result; // 目标不在图里：空路径，不抛异常（概念页自己会报 404）
         }
 
-        // ---------- 1. DEPENDS_ON 有向邻接（Set 去重，忽略自环） ----------
+        // ---------- 1. 有序边的有向邻接（Set 去重，忽略自环） ----------
         int n = index.size();
         List<Set<Integer>> dep = new ArrayList<>(n);
         for (int i = 0; i < n; i++) {
             dep.add(new LinkedHashSet<>());
         }
         for (GraphTopology.Edge edge : topology.edges()) {
-            if (!DEPENDS.equals(edge.relationship())) {
+            if (!ORDER_RELATIONS.contains(edge.relationship())) {
                 continue;
             }
             Integer a = index.get(edge.source().trim());
