@@ -44,8 +44,9 @@ public class ReviewController {
     @GetMapping("/session")
     public Result<ReviewSessionVO> session(@RequestParam(defaultValue = "20") int size,
                                            @RequestParam(required = false) String focus,
-                                           @RequestParam(required = false) String target) {
-        return Result.ok(reviewService.session(getCurrentUserId(), size, focus, target));
+                                           @RequestParam(required = false) String target,
+                                           @RequestParam(required = false) String concept) {
+        return Result.ok(reviewService.session(getCurrentUserId(), size, focus, target, concept));
     }
 
     /**

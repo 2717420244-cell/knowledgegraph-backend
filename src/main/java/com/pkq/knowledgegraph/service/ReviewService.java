@@ -86,11 +86,24 @@ public class ReviewService {
      * 悄悄换题会让用户以为「系统按我说的做了」，实际考点已经变了。
      */
     public ReviewSessionVO session(Long userId, int size, String focus, String target) {
+        return session(userId, size, focus, target, null);
+    }
+
+    /**
+     * 出题入口。{@code concept} 非空即「严格单概念复习」：只考这一个概念，
+     * 素材不足就少出题，绝不回落到同主题或全库。
+     */
+    public ReviewSessionVO session(Long userId, int size, String focus, String target, String concept) {
         int want = size < MIN_SIZE || size > MAX_SIZE ? DEFAULT_SIZE : size;
         String focusName = focus == null ? null : focus.trim();
         if (focusName != null && focusName.isEmpty()) {
             focusName = null;
         }
+        String conceptName = concept == null ? null : concept.trim();
+        if (conceptName != null && conceptName.isEmpty()) {
+            conceptName = null;
+        }
+        boolean strict = conceptName != null;
 
         GraphTopology topology = neo4jGraphService.loadTopology(userId);
         Set<String> allowed = new HashSet<>(neo4jGraphService.allowedRelations());
@@ -107,7 +120,13 @@ public class ReviewService {
             targetName = null;
         }
         Map<String, Integer> orderIndex = Map.of();
-        if (targetName != null) {
+        if (strict) {
+            // 原句挖空两个方向都能用：「细胞学说依赖显微镜」这句挖掉「显微镜」，考的仍是显微镜。
+            // 只取「以它为主语」的边会让「显微镜 / 核糖体 / 细胞壁」这类多为宾语的节点一题都出不了。
+            // 关系题 / 方向题的约束放在下面调用 generate 时单独收紧（那种题面必须把它当主语）。
+            pool = involving(structural, conceptName);
+            focusHint = "";
+        } else if (targetName != null) {
             List<ReviewOrderService.Item> order = ReviewOrderService.prerequisiteOrder(topology, targetName, want);
             if (order.isEmpty()) {
                 focusHint = "「" + targetName + "」在图谱里没有记录到前置关系（或它不在图里），本轮按随机出题。";
@@ -173,7 +192,11 @@ public class ReviewService {
         for (Map.Entry<String, MasteryQuery.Mastery> e : masteryQuery.byConcept(userId).entrySet()) {
             testedCount.put(e.getKey(), e.getValue().total());
         }
-        Set<String> exclude = new HashSet<>(reviewRecordMapper.recentKeys(userId, DENY_WINDOW_DAYS));
+        // 严格单概念复习不做「3 天内出过的题不再出」去重：用户是专门点它来复习的，
+        // 同一个概念一周内练两次是正常需求，去重会让第二次点进来一道题都没有。
+        Set<String> exclude = strict
+                ? Set.of()
+                : new HashSet<>(reviewRecordMapper.recentKeys(userId, DENY_WINDOW_DAYS));
 
         // 聚焦模式关掉多跳：多跳题测的是中间概念，不是用户点名要练的那个
         // 填空优先：题面来自笔记原句，最像试卷；不够再用关系/方向题补位
@@ -184,8 +207,20 @@ public class ReviewService {
             clozeUniverse.add(edge.source());
             clozeUniverse.add(edge.target());
         }
-        List<ReviewQuestionService.ReviewQuestion> questions = new ArrayList<>(
-                ReviewQuestionService.clozeQuestions(usable, texts, exclude,
+        if (strict) {
+            // 严格复习的题库只有 1—2 条边，选项池会小到凑不出 4 个干扰项（实测「显微镜」一条都出不了）。
+            // 干扰项从全图通过核验的概念里取，仍然都是笔记里真实出现的概念。
+            for (GraphTopology.Edge edge : structural) {
+                clozeUniverse.add(edge.source());
+                clozeUniverse.add(edge.target());
+            }
+        }
+        // 严格模式先按「含这个概念名的原句」挖空：答案永远是它自己；
+        // 普通模式的填空题会在边的两端里挑一端，容易变成「考它」却考了邻居
+        List<ReviewQuestionService.ReviewQuestion> questions = new ArrayList<>(strict
+                ? ReviewQuestionService.clozeForConcept(usable, texts, conceptName, exclude,
+                        new ArrayList<>(clozeUniverse), want, new Random())
+                : ReviewQuestionService.clozeQuestions(usable, texts, exclude,
                         new ArrayList<>(clozeUniverse), want, new Random()));
         int remain = want - questions.size();
         if (remain > 0) {
@@ -193,8 +228,10 @@ public class ReviewService {
             for (ReviewQuestionService.ReviewQuestion q : questions) {
                 keys.add(q.key());
             }
+            // 严格模式下补位的只能是「主语是它」的边：关系题/方向题的答案必须落在它身上
+            List<GraphTopology.Edge> generatePool = strict ? anchored(usable, conceptName) : usable;
             for (ReviewQuestionService.ReviewQuestion q : ReviewQuestionService.generate(
-                    usable, testedCount, exclude, remain, new Random(), focusName != null)) {
+                    generatePool, testedCount, exclude, remain, new Random(), strict || focusName != null)) {
                 if (questions.size() >= want) {
                     break;
                 }
@@ -228,19 +265,44 @@ public class ReviewService {
             vos.add(toVO(question));
         }
 
-        String hint = hintOf(vos, want, pool, usable);
+        String hint = hintOf(vos, want, pool, usable, !strict);
         if (!focusHint.isEmpty()) {
             hint = hint.isEmpty() ? focusHint : focusHint + " " + hint;
         }
-        log.info("复习出题 user={} 请求={} 实际={} L1={} L3={} focus={} fallback={}", userId, want, vos.size(),
-                pool.size(), usable.size(), focusName, focusFallback);
-        return new ReviewSessionVO(vos, pool.size(), usable.size(), hint, focusName, focusFallback);
+        if (strict) {
+            String strictHint;
+            if (usable.isEmpty()) {
+                strictHint = "「" + conceptName + "」在图谱里没有可用的明确关系（只有 RELATED_TO 或没有任何边），"
+                        + "这一轮出不了题——先到概念页给它补一条 DEPENDS_ON / IS_A 关系，或换个节点。";
+            } else if (vos.size() < want) {
+                strictHint = "「" + conceptName + "」只有 " + usable.size() + " 条明确关系，本轮 " + vos.size()
+                        + " 题：题量由它自己的笔记内容决定，没有拿别的概念凑数。";
+            } else {
+                strictHint = "";
+            }
+            hint = strictHint.isEmpty() ? hint : (hint.isEmpty() ? strictHint : strictHint + " " + hint);
+        }
+        log.info("复习出题 user={} 请求={} 实际={} L1={} L3={} focus={} concept={} fallback={}", userId, want,
+                vos.size(), pool.size(), usable.size(), focusName, conceptName, focusFallback);
+        return new ReviewSessionVO(vos, pool.size(), usable.size(), hint, strict ? conceptName : focusName,
+                focusFallback, conceptName, strict);
     }
 
     private static List<GraphTopology.Edge> anchored(List<GraphTopology.Edge> edges, String name) {
         List<GraphTopology.Edge> out = new ArrayList<>();
         for (GraphTopology.Edge edge : edges) {
             if (name.equals(edge.source())) {
+                out.add(edge);
+            }
+        }
+        return out;
+    }
+
+    /** 与某个概念相连的全部边（不区分方向）：挖空题题面只要有它就算「在复习它」 */
+    private static List<GraphTopology.Edge> involving(List<GraphTopology.Edge> edges, String name) {
+        List<GraphTopology.Edge> out = new ArrayList<>();
+        for (GraphTopology.Edge edge : edges) {
+            if (name.equals(edge.source()) || name.equals(edge.target())) {
                 out.add(edge);
             }
         }
@@ -267,7 +329,8 @@ public class ReviewService {
      * 会以为功能坏了；实际是图谱里的关系还没通过出处核验。
      */
     private String hintOf(List<ReviewQuestionVO> questions, int want,
-                          List<GraphTopology.Edge> structural, List<GraphTopology.Edge> usable) {
+                          List<GraphTopology.Edge> structural, List<GraphTopology.Edge> usable,
+                          boolean dedupe) {
         if (questions.isEmpty()) {
             if (structural.isEmpty()) {
                 return "知识图谱里还没有可用于出题的关系，先解析几篇笔记。";
@@ -276,9 +339,16 @@ public class ReviewService {
                 return "有 " + structural.size() + " 条关系，但都没有通过「出处核验」（两个概念要在同一篇笔记正文里同时出现）。"
                         + "这通常意味着这些关系是抽取时跨段拼接的，请先检查笔记或做一次图谱纠错。";
             }
+            if (!dedupe) {
+                return "这一轮出不了题：笔记原句里找不到含这个概念名、并且能挖空的句子。";
+            }
             return "题库里的题目都出现在最近 " + DENY_WINDOW_DAYS + " 天里了，换一批需要等几天，或先增加笔记。";
         }
         if (questions.size() < want) {
+            if (!dedupe) {
+                return "本次只凑出 " + questions.size() + " 道题（这个概念的可用关系 " + usable.size()
+                        + " 条，能挖空的原句就这些）。";
+            }
             return "本次只凑出 " + questions.size() + " 道题（可用关系 " + usable.size()
                     + " 条，且与最近 " + DENY_WINDOW_DAYS + " 天出过的题去重）。";
         }

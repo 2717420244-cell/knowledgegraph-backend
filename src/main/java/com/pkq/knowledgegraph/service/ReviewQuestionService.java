@@ -473,6 +473,79 @@ public final class ReviewQuestionService {
         return out;
     }
 
+    /**
+     * 严格单概念填空：答案永远是这个概念本身。
+     *
+     * <p>普通的 {@link #clozeQuestions} 在一条边的两端里挑一端挖空，于是「考 Harness」的一轮里
+     * 会混进「Harness 依赖 ____」（答案是别的概念）这类题——用户点的是 Harness，一半题却在考别人。
+     * 这里只从「含这个概念名的原句」里把它挖掉，题面与答案都落在这一个概念上。
+     *
+     * <p>题量由素材决定：一个概念在笔记里只出现过 2 句，就只出 2 题，不拿别的概念凑满。
+     */
+    public static List<ReviewQuestion> clozeForConcept(List<GraphTopology.Edge> edges,
+                                                       Map<Long, String> texts,
+                                                       String concept,
+                                                       Set<String> exclude,
+                                                       List<String> universe,
+                                                       int max,
+                                                       Random random) {
+        List<ReviewQuestion> out = new ArrayList<>();
+        if (concept == null || concept.isBlank() || texts == null || texts.isEmpty() || max <= 0) {
+            return out;
+        }
+        List<String> sentences = new ArrayList<>();
+        for (String text : texts.values()) {
+            sentences.addAll(sentencesOf(text));
+        }
+        if (sentences.isEmpty()) {
+            return out;
+        }
+        // 短句优先：长句挖空后题面太长，选项又挤在下面，读起来像阅读理解
+        sentences.sort(Comparator.comparingInt(String::length));
+
+        Map<String, String> relationOf = new HashMap<>();
+        if (edges != null) {
+            for (GraphTopology.Edge edge : edges) {
+                if (concept.equals(edge.source()) && edge.target() != null) {
+                    relationOf.putIfAbsent(edge.target(), edge.relationship());
+                }
+            }
+        }
+        Set<String> usedStems = new HashSet<>();
+        for (String sentence : sentences) {
+            if (out.size() >= max) {
+                break;
+            }
+            if (!containsName(sentence, concept)) {
+                continue;
+            }
+            // 句子里还有别的概念时，正好用它当 key 的另一端，同一个 key 不会重复出
+            String other = "";
+            for (String name : relationOf.keySet()) {
+                if (!name.equals(concept) && containsName(sentence, name)) {
+                    other = name;
+                    break;
+                }
+            }
+            String relation = other.isEmpty() ? "SELF" : relationOf.getOrDefault(other, "SELF");
+            String stem = blankFirst(sentence, concept);
+            if (stem == null || !usedStems.add(stem)) {
+                continue;
+            }
+            String key = keyOf(QuestionType.CLOZE.name(), concept, relation, other, null);
+            if (exclude != null && exclude.contains(key)) {
+                continue;
+            }
+            List<Option> options = clozeOptions(concept, stem, universe, random);
+            if (options == null) {
+                continue;
+            }
+            out.add(new ReviewQuestion(key, QuestionType.CLOZE, concept, Difficulty.NORMAL,
+                    concept, relation, other, "", stem, options, concept));
+        }
+        return out;
+    }
+
     private static List<String> sentencesOf(String text) {
         List<String> out = new ArrayList<>();
         if (text == null) {
@@ -538,17 +611,25 @@ public final class ReviewQuestionService {
         return stem.toLowerCase(Locale.ROOT).contains(name.toLowerCase(Locale.ROOT)) ? null : stem;
     }
 
-    /** 三个干扰项：不能是答案、不能出现在句子里（否则一句话有两个正确答案） */
+    /**
+     * 三个干扰项：不能是答案、不能出现在句子里（否则一句话有两个正确答案）、
+     * 也不能与答案互相包含——「显微镜」和「显微镜成像」同时出现时，选项本身就是提示。
+     */
     private static List<Option> clozeOptions(String answer, String stem, List<String> universe, Random random) {
         Set<String> taken = new HashSet<>();
         taken.add(answer);
         String lowerStem = stem.toLowerCase(Locale.ROOT);
+        String lowerAnswer = answer.toLowerCase(Locale.ROOT);
         List<String> pool = new ArrayList<>();
         for (String name : universe) {
             if (name == null || name.length() < MIN_NAME_LENGTH || taken.contains(name)) {
                 continue;
             }
-            if (lowerStem.contains(name.toLowerCase(Locale.ROOT))) {
+            String lower = name.toLowerCase(Locale.ROOT);
+            if (lowerStem.contains(lower)) {
+                continue;
+            }
+            if (lower.contains(lowerAnswer) || lowerAnswer.contains(lower)) {
                 continue;
             }
             pool.add(name);

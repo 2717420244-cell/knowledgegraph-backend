@@ -35,4 +35,10 @@ public class ReviewSessionVO {
 
     /** true 表示聚焦失败、已放宽到全库（hint 里会写明） */
     private boolean focusFallback;
+
+    /** 严格单概念复习时回显的那个概念（题面与答案都落在它身上） */
+    private String concept;
+
+    /** true 表示严格模式：题量由素材决定，不足也不换成别的概念 */
+    private boolean strict;
 }
