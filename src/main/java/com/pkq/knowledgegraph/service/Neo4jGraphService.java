@@ -983,11 +983,19 @@ public class Neo4jGraphService {
                   AND a.ownerId = $ownerId AND b.ownerId = $ownerId
                 RETURN count(r) AS c
                 """, ownerId));
+        // 孤立 = 与「其他实体」之间一条关系都没有。必须排掉 CONTAINS：
+        // 每个概念都被所属笔记 CONTAINS 指向，把 -()-- 当成度数会永远得 0，
+        // 与断层诊断（只算实体间边）的口径对不上。
         stats.setIsolatedNodeCount(countOne("""
                 MATCH (n)
                 WHERE %s
                   AND n.ownerId = $ownerId
-                  AND NOT (n)--()
+                  AND NOT EXISTS {
+                      (n)-[r]-(m)
+                      WHERE type(r) <> 'CONTAINS'
+                        AND m.ownerId = $ownerId
+                        AND any(l IN labels(m) WHERE l IN ['Concept', 'Person', 'Event'])
+                  }
                 RETURN count(n) AS c
                 """.formatted(visibleEntity("n")), ownerId));
 
