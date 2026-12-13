@@ -17,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -144,6 +145,48 @@ class NoteImportServiceTest {
         BusinessException e = assertThrows(BusinessException.class, () -> service.importFile(file, 7L));
         assertEquals(400, e.getCode());
         assertTrue(e.getMessage().contains("1MB"));
+    }
+
+    // ==================== 判重（同一份文件导两次） ====================
+
+    @Test
+    void 同一份内容第二次导入时不再新建笔记() {
+        String body = "细胞学说是关于生物体结构统一性的学说。\n它由施莱登和施旺主要建立，"
+                + "后人加以修正。\n判断一个学说是否成立，要看它能否解释已有的观察结果。";
+        NoteVO existing = new NoteVO();
+        existing.setId(220L);
+        existing.setStatus("parsed");
+        when(noteService.findByContentHash(eq(7L), eq(ContentHash.of(body)))).thenReturn(existing);
+
+        NoteVO vo = service.importFile(utf8("细胞学说.md", body), 7L);
+
+        assertEquals(220L, vo.getId(), "命中重复时应返回已有笔记的 id");
+        assertTrue(vo.getDuplicate(), "应标记 duplicate=true，前端据此显示「已存在，跳过」");
+        verify(noteService, never()).create(any(CreateNoteRequest.class), eq(7L));
+        assertEquals("parsed", vo.getStatus());
+    }
+
+    @Test
+    void force为true时仍然新建一份副本() {
+        String body = "光合作用把光能转变成化学能，储存在有机物中。\n"
+                + "光反应发生在类囊体薄膜上，暗反应在叶绿体基质中进行。\n"
+                + "两个阶段通过 ATP 与 NADPH 联系。";
+        when(noteService.findByContentHash(eq(7L), any())).thenReturn(new NoteVO());
+
+        service.importFile(utf8("光合作用.md", body), 7L, true);
+
+        verify(noteService).create(any(CreateNoteRequest.class), eq(7L));
+    }
+
+    @Test
+    void 太短的正文不参与判重() {
+        // 「待补充」这类占位笔记本来就会有多篇内容一样，判重会吞掉用户操作
+        MockMultipartFile file = utf8("todo.md", "待补充");
+
+        service.importFile(file, 7L);
+
+        verify(noteService, never()).findByContentHash(any(), any());
+        verify(noteService).create(any(CreateNoteRequest.class), eq(7L));
     }
 
     // ==================== 辅助 ====================

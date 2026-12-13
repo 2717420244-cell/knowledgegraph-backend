@@ -12,6 +12,7 @@ import com.pkq.knowledgegraph.model.vo.NoteVO;
 import com.pkq.knowledgegraph.service.NoteService;
 import com.pkq.knowledgegraph.service.Neo4jGraphService;
 import com.pkq.knowledgegraph.service.ChunkIndex;
+import com.pkq.knowledgegraph.service.ContentHash;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -42,10 +43,20 @@ public class NoteServiceImpl implements NoteService {
         note.setSourceUrl(request.getSourceUrl());
         note.setFileType(request.getFileType() == null ? "markdown" : request.getFileType());
         note.setStatus("draft");
+        note.setContentHash(ContentHash.of(request.getContent()));
 
         noteMapper.insert(note);
         log.info("笔记创建成功, id={}, userId={}", note.getId(), userId);
         return NoteVO.from(note);
+    }
+
+    @Override
+    public NoteVO findByContentHash(Long userId, String contentHash) {
+        if (contentHash == null || contentHash.isBlank()) {
+            return null;
+        }
+        Note note = noteMapper.selectByContentHash(userId, contentHash);
+        return note == null ? null : NoteVO.from(note);
     }
 
     // ==================== 更新 ====================
@@ -165,6 +176,18 @@ public class NoteServiceImpl implements NoteService {
     public NoteVO getById(Long noteId, Long userId) {
         Note note = getOwnNote(noteId, userId);
         return NoteVO.from(note);
+    }
+
+    @Override
+    public boolean exists(Long noteId, Long userId) {
+        if (noteId == null || userId == null) {
+            return false;
+        }
+        // selectCount 会自动带上 deleted = 0（@TableLogic），这里再按 userId 收窄，避免越权计数
+        Long count = noteMapper.selectCount(new LambdaQueryWrapper<Note>()
+                .eq(Note::getId, noteId)
+                .eq(Note::getUserId, userId));
+        return count != null && count > 0;
     }
 
     // ==================== 搜索 ====================

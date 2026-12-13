@@ -10,6 +10,16 @@ public interface NoteService {
 
     NoteVO create(CreateNoteRequest request, Long userId);
 
+    /**
+     * 导入判重：同一用户下正文 MD5 相同的已存在笔记（不含已删除）。
+     *
+     * <p>返回 VO 而不是实体，是因为调用方（导入接口）要把它原样回给前端：
+     * 前端据此显示「已存在，跳过」，而不是再显示一次新建成功。
+     *
+     * @return 命中的笔记；没有则返回 null
+     */
+    NoteVO findByContentHash(Long userId, String contentHash);
+
     NoteVO update(Long noteId, UpdateNoteRequest request, Long userId);
 
     void delete(Long noteId, Long userId);
@@ -17,6 +27,14 @@ public interface NoteService {
     List<NoteVO> listByUser(Long userId, int page, int size);
 
     NoteVO getById(Long noteId, Long userId);
+
+    /**
+     * 笔记是否还存在（未逻辑删除）。
+     *
+     * <p>给异步解析用：抽取完成到写图之间可能隔着十几秒，这期间笔记可能已被删除。
+     * 不能用 {@link #getById} 代替——它在不存在时抛 404，而这里需要的是「安静地问一句」。
+     */
+    boolean exists(Long noteId, Long userId);
 
     List<NoteVO> search(String keyword, Long userId);
 

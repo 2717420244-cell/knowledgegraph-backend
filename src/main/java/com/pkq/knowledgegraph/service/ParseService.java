@@ -76,6 +76,15 @@ public class ParseService {
             extraction = CorrectionFilter.apply(
                     graphCorrectionService.loadFor(userId), extraction);
 
+            // 4.8 写库前再确认一次笔记还在。
+            //     解析是异步的，抽取要 10~30 秒，这期间用户完全可能把笔记删掉；
+            //     如果直接写下去，会留下一个 MySQL 里已经不存在、Neo4j 里还连着一堆概念的
+            //     幽灵 Document（实测过：删掉正在解析的笔记，图谱会多出 4 个概念）。
+            if (!noteService.exists(noteId, userId)) {
+                log.info("笔记已删除，丢弃本次解析结果, noteId={}, userId={}", noteId, userId);
+                throw new BusinessException(404, "笔记已删除，解析已取消");
+            }
+
             // 5. 清掉上一次解析留下的痕迹（Document 的 CONTAINS 边 + 无人引用的孤儿实体）
             //    否则编辑过的笔记重解析后，旧实体会一直连着这篇笔记
             neo4jGraphService.clearNoteGraph(noteId, userId);

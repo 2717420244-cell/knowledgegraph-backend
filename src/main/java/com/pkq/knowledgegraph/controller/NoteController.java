@@ -50,10 +50,16 @@ public class NoteController {
      * 也不用在这里处理「部分成功」的响应结构。
      */
     @PostMapping("/import")
-    public Result<NoteVO> importFile(@RequestParam("file") MultipartFile file) {
+    public Result<NoteVO> importFile(
+            @RequestParam("file") MultipartFile file,
+            @RequestParam(value = "force", defaultValue = "false") boolean force) {
         Long userId = getCurrentUserId();
-        NoteVO vo = noteImportService.importFile(file, userId);
-        parseQueueService.enqueue(userId, vo.getId());
+        NoteVO vo = noteImportService.importFile(file, userId, force);
+        // 重复导入命中的是已有笔记：已解析的不必再排队；仍是 draft 的说明上次没解析成，
+        // 正好借这次导入重试一次，用户不用另外去找「解析」按钮。
+        if (!Boolean.TRUE.equals(vo.getDuplicate()) || "draft".equals(vo.getStatus())) {
+            parseQueueService.enqueue(userId, vo.getId());
+        }
         return Result.ok(vo);
     }
 

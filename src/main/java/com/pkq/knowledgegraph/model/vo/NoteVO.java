@@ -26,6 +26,15 @@ public class NoteVO {
     private Boolean queued;
 
     /**
+     * 本次导入是否命中了已存在的笔记（不入库，只在导入接口回填）。
+     *
+     * <p>命中时 {@link #getId()} 指向那篇已经存在的笔记，前端据此显示「已存在，跳过 N 篇」。
+     * 不用 409 报错，是因为批量导入 12 个文件时，报错会让「9 个成功、3 个重复」变成一个
+     * 需要用户逐条处理的错误列表；而重复本身并不是错误。
+     */
+    private Boolean duplicate;
+
+    /**
      * Entity → VO。把 Note 转成前端需要的格式。
      * 隐藏了 userId 和 deleted——这两个字段不应该暴露给前端。
      */

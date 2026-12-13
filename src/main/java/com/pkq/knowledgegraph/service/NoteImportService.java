@@ -47,11 +47,19 @@ public class NoteImportService {
     private final NoteService noteService;
 
     /**
-     * 导入单个文件。
-     *
-     * @return 新建的笔记（status=draft，fileType=markdown/text）
+     * 导入单个文件（不判重，兼容旧调用与测试）。
      */
     public NoteVO importFile(MultipartFile file, Long userId) {
+        return importFile(file, userId, false);
+    }
+
+    /**
+     * 导入单个文件。
+     *
+     * @param force true 表示「我知道重复了，仍要一份副本」；默认 false，命中已有笔记就跳过新建
+     * @return 新建的笔记（status=draft）；命中重复时返回已有的那篇，并置 duplicate=true
+     */
+    public NoteVO importFile(MultipartFile file, Long userId, boolean force) {
         if (file == null) {
             throw new BusinessException(400, "请选择要导入的文件");
         }
@@ -72,6 +80,18 @@ public class NoteImportService {
         String content = cleanContent(decode(file));
         if (content.isBlank()) {
             throw new BusinessException(400, "文件内容为空");
+        }
+
+        // 判重放在解码与清洗之后：BOM、CRLF、首尾空白的差异都已经被抹平，
+        // 同一份文件即使被记事本另存过一次，指纹仍然一致。
+        if (!force && !ContentHash.tooShortToCompare(content)) {
+            NoteVO existing = noteService.findByContentHash(userId, ContentHash.of(content));
+            if (existing != null) {
+                existing.setDuplicate(true);
+                log.info("导入命中已有笔记，跳过新建, noteId={}, userId={}, file={}",
+                        existing.getId(), userId, filename);
+                return existing;
+            }
         }
 
         CreateNoteRequest request = new CreateNoteRequest();

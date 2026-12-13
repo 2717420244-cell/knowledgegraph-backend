@@ -66,4 +66,18 @@ public interface NoteMapper extends BaseMapper<Note> {
             + "AND CHAR_LENGTH(IFNULL(content, '')) > 0 "
             + "AND updated_at > DATE_SUB(NOW(), INTERVAL 2 HOUR)")
     List<Note> selectRecentDrafts();
+
+    /**
+     * 导入判重：同一用户下正文 MD5 相同的未删除笔记。
+     *
+     * <p>排序把 parsed 排在 draft 前面：如果历史数据里已经有重复（本次修复之前导入的），
+     * 复导入时应该命中的是「已经解析好的那篇」，而不是另一篇待解析的。
+     * 同状态下取 id 最小（最早创建）的那篇，保证多次导入结果稳定。
+     *
+     * <p>用 LIMIT 1 而不是要求唯一：唯一索引在逻辑删除下会出问题（见 init.sql 注释），
+     * 所以判重放在应用层，这里允许返回多行中的第一条。
+     */
+    @Select("SELECT * FROM note WHERE user_id = #{userId} AND content_hash = #{hash} AND deleted = 0 "
+            + "ORDER BY (status = 'parsed') DESC, id ASC LIMIT 1")
+    Note selectByContentHash(@Param("userId") Long userId, @Param("hash") String hash);
 }

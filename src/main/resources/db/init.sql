@@ -24,11 +24,14 @@ CREATE TABLE IF NOT EXISTS note (
     content     LONGTEXT              COMMENT 'Markdown 原文',
     file_type   VARCHAR(16)  DEFAULT 'markdown' COMMENT 'markdown / pdf',
     status      VARCHAR(16)  DEFAULT 'draft' COMMENT 'draft-未解析 / parsing-解析中 / parsed-已解析 / archived-归档',
+    content_hash CHAR(32)     DEFAULT '' COMMENT '正文 MD5，导入判重用（同一份文件导两次不会变成两篇）',
     source_url  VARCHAR(1024)         COMMENT '原文链接',
     deleted     TINYINT      DEFAULT 0 COMMENT '逻辑删除: 0-未删除, 1-已删除',
     created_at  DATETIME     DEFAULT CURRENT_TIMESTAMP,
     updated_at  DATETIME     DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-    INDEX idx_user_id (user_id)
+    INDEX idx_user_id (user_id),
+    -- 只做普通索引，不做唯一索引：deleted 只有 0/1，唯一键会让「删掉再导入同一篇」撞键
+    INDEX idx_user_hash (user_id, content_hash)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 问答会话表：一次「进入问答页」的问答都归在最新那个会话下
