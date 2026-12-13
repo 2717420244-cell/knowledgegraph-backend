@@ -45,4 +45,25 @@ public interface NoteMapper extends BaseMapper<Note> {
             + "AND id IN <foreach collection='ids' item='id' open='(' separator=',' close=')'>#{id}</foreach>"
             + "</script>")
     List<Note> selectContents(@Param("userId") Long userId, @Param("ids") Collection<Long> ids);
+
+    /**
+     * 启动恢复：把卡在 parsing 的笔记全部放回 draft。
+     *
+     * <p>队列是内存实现，进程一崩，「解析中」这个状态就再没人推进了。
+     * 启动时统一重置，这些笔记随后会被 {@link #selectRecentDrafts()} 重新挑出来入队。
+     * 只重置解析中、不动 parsed —— 已解析的笔记不该因为重启变成待解析。
+     */
+    @Update("UPDATE note SET status = 'draft' WHERE status = 'parsing' AND deleted = 0")
+    int resetAllParsing();
+
+    /**
+     * 启动恢复：最近 2 小时写入过、有正文、还没解析的笔记。
+     *
+     * <p>只取最近 2 小时是为了给恢复范围划一条界线：演示库里躺着几天前的草稿
+     * （用户写完没想解析），重启后一起送进队列等于替他花钱调模型。
+     */
+    @Select("SELECT id, user_id FROM note WHERE deleted = 0 AND status = 'draft' "
+            + "AND CHAR_LENGTH(IFNULL(content, '')) > 0 "
+            + "AND updated_at > DATE_SUB(NOW(), INTERVAL 2 HOUR)")
+    List<Note> selectRecentDrafts();
 }

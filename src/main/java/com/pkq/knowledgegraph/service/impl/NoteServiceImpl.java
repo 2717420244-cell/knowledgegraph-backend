@@ -230,4 +230,23 @@ public class NoteServiceImpl implements NoteService {
             log.warn("解析失败，笔记状态回退为未解析, id={}", noteId);
         }
     }
+
+    // ==================== 解析队列的启动恢复 ====================
+
+    @Override
+    @Transactional
+    public int resetStaleParsing() {
+        int rows = noteMapper.resetAllParsing();
+        if (rows > 0) {
+            log.info("启动恢复：{} 篇卡在「解析中」的笔记已放回未解析", rows);
+        }
+        return rows;
+    }
+
+    @Override
+    public List<NoteBrief> listRecentDrafts() {
+        return noteMapper.selectRecentDrafts().stream()
+                .map(n -> new NoteBrief(n.getId(), n.getUserId()))
+                .toList();
+    }
 }

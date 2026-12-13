@@ -8,6 +8,7 @@ import com.pkq.knowledgegraph.security.UserPrincipal;
 import com.pkq.knowledgegraph.service.NoteImportService;
 import com.pkq.knowledgegraph.service.NoteService;
 import com.pkq.knowledgegraph.service.Neo4jGraphService;
+import com.pkq.knowledgegraph.service.ParseQueueService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.core.Authentication;
@@ -25,6 +26,7 @@ public class NoteController {
     private final NoteService noteService;
     private final NoteImportService noteImportService;
     private final Neo4jGraphService neo4jGraphService;
+    private final ParseQueueService parseQueueService;
 
     // ==================== 创建 ====================
 
@@ -32,13 +34,17 @@ public class NoteController {
     public Result<NoteVO> create(@Valid @RequestBody CreateNoteRequest request) {
         Long userId = getCurrentUserId();
         NoteVO vo = noteService.create(request, userId);
+        // 新建时已经带正文（比如「新建并粘贴全文」）就直接排队解析；空笔记等正文写进来再说
+        if (vo.getContent() != null && !vo.getContent().isBlank()) {
+            parseQueueService.enqueue(userId, vo.getId());
+        }
         return Result.ok(vo);
     }
 
     // ==================== 文件导入 ====================
 
     /**
-     * 上传 .md / .txt 导入为笔记（只建笔记，解析由前端再调 POST /api/notes/{id}/parse）。
+     * 上传 .md / .txt 导入为笔记。导入只建笔记，解析交给后台队列自动完成。
      *
      * 只收单文件：多文件由前端逐个调用，一篇失败不影响其它篇，
      * 也不用在这里处理「部分成功」的响应结构。
@@ -46,7 +52,9 @@ public class NoteController {
     @PostMapping("/import")
     public Result<NoteVO> importFile(@RequestParam("file") MultipartFile file) {
         Long userId = getCurrentUserId();
-        return Result.ok(noteImportService.importFile(file, userId));
+        NoteVO vo = noteImportService.importFile(file, userId);
+        parseQueueService.enqueue(userId, vo.getId());
+        return Result.ok(vo);
     }
 
     // ==================== 更新 ====================
@@ -57,6 +65,11 @@ public class NoteController {
             @Valid @RequestBody UpdateNoteRequest request) {
         Long userId = getCurrentUserId();
         NoteVO vo = noteService.update(id, request, userId);
+        // 正文改过（状态被打回 draft）就延时重排：6 秒内再改会覆盖这一次，避免连续编辑反复调模型。
+        // 纯改标题不会把状态打回 draft，这里自然不会触发。
+        if ("draft".equals(vo.getStatus()) && vo.getContent() != null && !vo.getContent().isBlank()) {
+            parseQueueService.enqueue(userId, vo.getId(), ParseQueueService.EDIT_DEBOUNCE_MS);
+        }
         return Result.ok(vo);
     }
 
@@ -77,6 +90,10 @@ public class NoteController {
             @RequestParam(defaultValue = "10") int size) {
         Long userId = getCurrentUserId();
         List<NoteVO> list = noteService.listByUser(userId, page, size);
+        // 回填「是否排队中」：状态字段只有 draft/parsing/parsed，排队这件事只在内存队列里
+        for (NoteVO vo : list) {
+            vo.setQueued(parseQueueService.isQueued(vo.getId()));
+        }
         return Result.ok(list);
     }
 

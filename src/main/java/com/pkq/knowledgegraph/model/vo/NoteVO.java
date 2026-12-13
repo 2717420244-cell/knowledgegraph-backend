@@ -18,6 +18,14 @@ public class NoteVO {
     private LocalDateTime updatedAt;
 
     /**
+     * 是否在解析队列里排队（不入库，只在列表接口里按内存队列回填）。
+     *
+     * <p>状态只有 draft / parsing / parsed 三个，用户分不清「等着解析」和「压根没打算解析」。
+     * 这个字段让列表能显示「排队中」，队列清空后自然变回 false。
+     */
+    private Boolean queued;
+
+    /**
      * Entity → VO。把 Note 转成前端需要的格式。
      * 隐藏了 userId 和 deleted——这两个字段不应该暴露给前端。
      */
