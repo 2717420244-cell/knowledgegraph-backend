@@ -23,6 +23,15 @@ public class Note {
     private String status;         // draft / parsing / parsed / archived
 
     /**
+     * 上次自动解析失败的原因；解析成功后清空。
+     *
+     * <p>不引入独立的 failed 状态：状态机仍是 draft → parsing → parsed，
+     * 失败退回 draft 的同时留下原因，前端据此把「未解析」显示成「未解析 · 上次失败」。
+     * 这样既不动已有的状态流转（与限流退避、409 互斥都不冲突），又不用让用户去翻日志。
+     */
+    private String parseError;
+
+    /**
      * 正文的 MD5（32 位小写）。
      *
      * <p>只为一件事存在：判断「这份文件是不是已经导过一次」。

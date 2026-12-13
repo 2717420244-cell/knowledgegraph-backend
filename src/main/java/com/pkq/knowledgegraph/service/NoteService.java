@@ -52,9 +52,12 @@ public interface NoteService {
     boolean tryMarkParsing(Long noteId, Long userId);
 
     /**
-     * 解析失败时把状态回退为 draft（仅当仍处于 parsing）。
+     * 解析失败时把状态回退为 draft（仅当仍处于 parsing），并记下失败原因。
+     *
+     * @param error 失败原因，会写进 note.parse_error 供界面显示；
+     *              限流这类「只是排早了」的情况传 null，不污染界面
      */
-    void markParseFailed(Long noteId, Long userId);
+    void markParseFailed(Long noteId, Long userId, String error);
 
     /**
      * 启动恢复：把卡在 parsing 的笔记全部放回 draft，返回受影响行数。

@@ -13,6 +13,15 @@ public class NoteVO {
     private String content;
     private String fileType;
     private String status;
+
+    /**
+     * 上次自动解析失败的原因，成功解析后为空。
+     *
+     * <p>失败仍退回 draft，前端据此把徽章显示成「未解析 · 上次失败」并给出原因，
+     * 否则用户只能看到「一直未解析」，分不清是没轮到还是已经失败。
+     */
+    private String parseError;
+
     private String sourceUrl;
     private LocalDateTime createdAt;
     private LocalDateTime updatedAt;
@@ -45,6 +54,7 @@ public class NoteVO {
         vo.setContent(note.getContent());
         vo.setFileType(note.getFileType());
         vo.setStatus(note.getStatus());
+        vo.setParseError(note.getParseError());
         vo.setSourceUrl(note.getSourceUrl());
         vo.setCreatedAt(note.getCreatedAt());
         vo.setUpdatedAt(note.getUpdatedAt());

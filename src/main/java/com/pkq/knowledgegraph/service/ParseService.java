@@ -99,8 +99,10 @@ public class ParseService {
             parseCacheService.put(noteId, note.getContent(), result);
             return result;
         } catch (RuntimeException e) {
-            // 任何一步失败都要把状态放回 draft，否则这篇笔记会永远显示「解析中」
-            noteService.markParseFailed(noteId, userId);
+            // 任何一步失败都要把状态放回 draft，否则这篇笔记会永远显示「解析中」。
+            // 限流（429）不算失败：队列会退避重排，写进 parse_error 只会让界面闪一下「失败」。
+            boolean rateLimited = e instanceof BusinessException be && be.getCode() == 429;
+            noteService.markParseFailed(noteId, userId, rateLimited ? null : e.getMessage());
             throw e;
         }
     }

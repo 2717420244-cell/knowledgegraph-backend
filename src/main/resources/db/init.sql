@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS note (
     content     LONGTEXT              COMMENT 'Markdown 原文',
     file_type   VARCHAR(16)  DEFAULT 'markdown' COMMENT 'markdown / pdf',
     status      VARCHAR(16)  DEFAULT 'draft' COMMENT 'draft-未解析 / parsing-解析中 / parsed-已解析 / archived-归档',
+    parse_error VARCHAR(500) DEFAULT NULL COMMENT '上次自动解析失败的原因；解析成功后清空',
     content_hash CHAR(32)     DEFAULT '' COMMENT '正文 MD5，导入判重用（同一份文件导两次不会变成两篇）',
     source_url  VARCHAR(1024)         COMMENT '原文链接',
     deleted     TINYINT      DEFAULT 0 COMMENT '逻辑删除: 0-未删除, 1-已删除',

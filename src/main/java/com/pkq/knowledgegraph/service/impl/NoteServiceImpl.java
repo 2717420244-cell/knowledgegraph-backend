@@ -228,6 +228,8 @@ public class NoteServiceImpl implements NoteService {
         Note note = getOwnNote(noteId, userId);   // 复用权限校验
         note.setStatus("parsed");
         noteMapper.updateById(note);
+        // 上一次的失败原因要清掉，否则会看到「已解析 · 上次失败」这种自相矛盾的状态
+        noteMapper.clearParseError(noteId);
         // 只有 parsed 的笔记进向量索引，所以解析完成是「该重建」的信号
         chunkIndex.rebuildAsync(userId);
         log.info("笔记状态更新为已解析, id={}", noteId);
@@ -248,9 +250,10 @@ public class NoteServiceImpl implements NoteService {
     }
 
     @Override
-    public void markParseFailed(Long noteId, Long userId) {
-        if (noteMapper.releaseParsing(noteId) > 0) {
-            log.warn("解析失败，笔记状态回退为未解析, id={}", noteId);
+    public void markParseFailed(Long noteId, Long userId, String error) {
+        String reason = error == null ? null : error.length() > 300 ? error.substring(0, 300) : error;
+        if (noteMapper.releaseParsing(noteId, reason) > 0) {
+            log.warn("解析失败，笔记状态回退为未解析, id={}, 原因={}", noteId, reason);
         }
     }
 

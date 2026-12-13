@@ -22,17 +22,24 @@ public interface NoteMapper extends BaseMapper<Note> {
      * 5 分钟阈值是给进程崩溃兜底的：卡在 parsing 的笔记过了这个时间能重新解析，
      * 否则一次断电就留下一篇永远解析不了的笔记。
      */
-    @Update("UPDATE note SET status = 'parsing', updated_at = NOW() "
+    @Update("UPDATE note SET status = 'parsing', parse_error = NULL, updated_at = NOW() "
             + "WHERE id = #{id} AND user_id = #{userId} AND deleted = 0 "
             + "AND (status <> 'parsing' OR updated_at < DATE_SUB(NOW(), INTERVAL 5 MINUTE))")
     int claimParsing(@Param("id") Long id, @Param("userId") Long userId);
 
     /**
-     * 解析失败/异常时把状态放回 draft。
+     * 解析失败/异常时把状态放回 draft，同时记下失败原因。
      * 条件里带 status = 'parsing'，避免把已经 parsed 的笔记打回未解析。
+     *
+     * @param error 失败原因（已截断）；限流这类「只是排早了」的情况传 null，不污染界面
      */
-    @Update("UPDATE note SET status = 'draft' WHERE id = #{id} AND status = 'parsing'")
-    int releaseParsing(@Param("id") Long id);
+    @Update("UPDATE note SET status = 'draft', parse_error = #{error} "
+            + "WHERE id = #{id} AND status = 'parsing'")
+    int releaseParsing(@Param("id") Long id, @Param("error") String error);
+
+    /** 解析成功：清掉上一次留下的失败原因（updateById 默认忽略 null，只能单独发一条） */
+    @Update("UPDATE note SET parse_error = NULL WHERE id = #{id}")
+    int clearParseError(@Param("id") Long id);
 
     /**
      * 只取正文（复习出题的「出处核验」用）。
