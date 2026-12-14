@@ -3,6 +3,7 @@ package com.pkq.knowledgegraph.service;
 import com.pkq.knowledgegraph.mapper.NoteMapper;
 import com.pkq.knowledgegraph.model.entity.Note;
 import com.pkq.knowledgegraph.model.vo.GraphTopicsVO;
+import com.pkq.knowledgegraph.model.vo.GraphTopology;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -42,13 +43,17 @@ public class GraphTopicService {
 
     private final Neo4jGraphService neo4jGraphService;
     private final NoteMapper noteMapper;
+    private final TopicReportService topicReportService;
 
     public GraphTopicsVO topics(Long ownerId) {
         long start = System.currentTimeMillis();
-        GraphTopicsVO result = GraphTopicAlgorithm.cluster(
-                neo4jGraphService.loadTopology(ownerId));
+        GraphTopology topology = neo4jGraphService.loadTopology(ownerId);
+        GraphTopicsVO result = GraphTopicAlgorithm.cluster(topology);
 
         attachNotes(result, ownerId);
+        // 社区报告：缓存命中直接填，未命中先给 pending 再后台生成（请求线程不等模型）
+        topicReportService.attach(result, topology, ownerId,
+                neo4jGraphService.loadConceptDescriptions(ownerId));
 
         log.info("topic clustering: {} nodes, {} clusters, cost {}ms",
                 result.getNodeCount(), result.getClusterCount(), System.currentTimeMillis() - start);

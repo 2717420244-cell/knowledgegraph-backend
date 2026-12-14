@@ -933,6 +933,30 @@ public class Neo4jGraphService {
     }
 
     /**
+     * 概念名 → 一句话描述。
+     *
+     * <p>只给社区报告用：报告要说「这块讲的是什么」，光有概念名和边说不出来，
+     * 得知道每个概念在笔记里被定义成了什么。拓扑本身不带描述（图算法不需要），
+     * 所以单独取一次，而不是把 {@link GraphTopology} 撑大——那个 record 是给
+     * 纯函数测试用的，多一个字段会让所有合成图用例都得编一段描述。
+     */
+    public Map<String, String> loadConceptDescriptions(Long ownerId) {
+        Map<String, String> result = new HashMap<>();
+        neo4jClient.query("""
+                        MATCH (n)
+                        WHERE %s AND n.ownerId = $ownerId
+                          AND coalesce(n.description, '') <> ''
+                        RETURN trim(n.name) AS name, n.description AS description
+                        """.formatted(visibleEntity("n")))
+                .bind(ownerId).to("ownerId")
+                .fetch()
+                .all()
+                .forEach(row -> result.put(String.valueOf(row.get("name")),
+                        String.valueOf(row.get("description"))));
+        return result;
+    }
+
+    /**
      * 概念名 → 它出自哪几篇笔记（Document.id）。
      *
      * <p>只给复习出题做「出处核验」用：一对概念如果能出现在同一篇笔记里，

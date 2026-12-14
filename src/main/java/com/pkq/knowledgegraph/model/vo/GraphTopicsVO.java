@@ -78,6 +78,51 @@ public class GraphTopicsVO {
 
         /** 支撑这个主题的笔记（按贡献概念数降序，最多 5 篇） */
         private List<NoteRef> notes = new ArrayList<>();
+
+        /**
+         * 社区报告：这块「讲了什么、断在哪、先看谁」。
+         *
+         * <p>这是 GraphRAG 里 Global Search 那一半：光有概念和边，只能回答「A 和 B 什么关系」，
+         * 回答不了「这一块我掌握到什么程度」。报告由后台异步生成（缓存进 Neo4j），
+         * 图变了（signature 变）才重算，所以页面加载不额外等模型。
+         */
+        private TopicReport report;
+    }
+
+    /**
+     * 一个主题的社区报告。
+     *
+     * <p>字段拆得细，是为了前端能分层展示：summary 一段话，gaps 是「断在哪」的清单，
+     * order 是「先看谁」的顺序，suggestedName 是给「簇名只是度数最高那个概念」这个缺陷兜底的建议名。
+     */
+    @Data
+    public static class TopicReport {
+
+        /** 建议的主题名（≤12 字）；为空表示沿用 name */
+        private String suggestedName;
+
+        /** 一段话概述（≤140 字） */
+        private String summary;
+
+        /** 你写清了什么（1—3 条） */
+        private List<String> clear = new ArrayList<>();
+
+        /** 断在哪（1—3 条，必须带具体概念名） */
+        private List<String> gaps = new ArrayList<>();
+
+        /** 建议先看顺序（概念名，来自本主题） */
+        private List<String> order = new ArrayList<>();
+
+        /** 一个可以直接问这一块的问题 */
+        private String question;
+
+        /** ready（模型生成） / fallback（无模型时的确定性模板） / pending（排队中） */
+        private String status;
+
+        /** llm / rule，说明这段文字是谁写的——答辩被问「哪来的」要看这个 */
+        private String source;
+
+        private long generatedAt;
     }
 
     /** 主题 → 笔记的落点：让「主题」也能回得到原文 */
